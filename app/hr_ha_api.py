@@ -31,7 +31,7 @@ import os
 import ssl
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
@@ -82,7 +82,7 @@ def _to_iso(ts: float) -> str:
     Home Assistant parses this with cv.datetime and requires the start to be on
     a bucket boundary, so the value handed in must already be aligned.
     """
-    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+    return datetime.fromtimestamp(ts, tz=UTC).isoformat()
 
 
 class HomeAssistantClient:

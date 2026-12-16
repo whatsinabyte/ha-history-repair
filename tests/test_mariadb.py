@@ -9,6 +9,7 @@ renames statistics_meta's columns.
 
 from __future__ import annotations
 
+from datetime import UTC
 from typing import Any
 
 import pytest
@@ -222,7 +223,7 @@ class TestAuditTableDdl:
 
 class TestRowToCorrection:
     def test_maps_a_row_onto_the_dataclass(self) -> None:
-        from datetime import datetime, timezone
+        from datetime import datetime
 
         correction = MariaDBAdapter._row_to_correction(
             {
@@ -235,7 +236,7 @@ class TestRowToCorrection:
                 "corrected_value": "20.2",
                 "quality": "spike",
                 "note": None,
-                "created_at": datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+                "created_at": datetime(2026, 1, 1, 12, 0, tzinfo=UTC),
                 "created_by": "marcel",
                 "restored_at": None,
                 "restored_by": None,
@@ -252,7 +253,7 @@ class TestRowToCorrection:
     @given(st.integers(min_value=0, max_value=1))
     def test_stats_corrected_is_always_a_bool(self, raw: int) -> None:
         # MySQL returns TINYINT(1) as an int; the API contract is a JSON bool.
-        from datetime import datetime, timezone
+        from datetime import datetime
 
         correction = MariaDBAdapter._row_to_correction(
             {
@@ -265,7 +266,7 @@ class TestRowToCorrection:
                 "corrected_value": "2",
                 "quality": "uncertain",
                 "note": None,
-                "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+                "created_at": datetime(2026, 1, 1, tzinfo=UTC),
                 "created_by": "u",
                 "restored_at": None,
                 "restored_by": None,

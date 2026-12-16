@@ -8,7 +8,7 @@ import logging
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, is_dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
@@ -96,7 +96,7 @@ def _csv_timestamp(value: str | float | None) -> str:
     if value is None or value == "":
         return ""
     if isinstance(value, (int, float)):
-        dt = datetime.fromtimestamp(value, tz=timezone.utc)
+        dt = datetime.fromtimestamp(value, tz=UTC)
     else:
         dt = datetime.fromisoformat(value)
     return dt.strftime("%Y-%m-%d %H:%M:%S")
