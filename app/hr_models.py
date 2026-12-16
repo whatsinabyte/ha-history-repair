@@ -8,10 +8,10 @@ nothing here may assume a SQL dialect.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 
 
-class SensorType(str, Enum):
+class SensorType(StrEnum):
     """How a sensor's statistics are aggregated.
 
     Derived from statistics_meta: a sensor carrying a sum is a counter, one
@@ -25,7 +25,7 @@ class SensorType(str, Enum):
     UNKNOWN = "unknown"
 
 
-class Quality(str, Enum):
+class Quality(StrEnum):
     """Why a value was wrong. Mirrors the audit table's ENUM."""
 
     BAD_COMM = "bad_comm"

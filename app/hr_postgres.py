@@ -55,7 +55,7 @@ import logging
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import psycopg
@@ -1377,7 +1377,7 @@ class PostgresAdapter(DatabaseAdapter):
             )
 
         ts = float(row["last_updated_ts"])
-        state_dt = datetime.fromtimestamp(ts, tz=timezone.utc).replace(tzinfo=None)
+        state_dt = datetime.fromtimestamp(ts, tz=UTC).replace(tzinfo=None)
 
         # Audit first: if the UPDATE below fails, this rolls back with it
         # and the database is left untouched (design document, 9.9).

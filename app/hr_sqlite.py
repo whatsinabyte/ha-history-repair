@@ -47,7 +47,7 @@ import sqlite3
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from hr_config import SQLiteConfig
@@ -205,7 +205,7 @@ def _utc_now_iso() -> str:
     default ones, so timestamps are handled explicitly here instead of on
     driver behaviour that is being removed.
     """
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _is_lock_error(err: sqlite3.OperationalError) -> bool:
@@ -1277,7 +1277,7 @@ class SQLiteAdapter(DatabaseAdapter):
             )
 
         ts = float(row["last_updated_ts"])
-        state_dt = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+        state_dt = datetime.fromtimestamp(ts, tz=UTC).isoformat()
 
         # Audit first: if the UPDATE below fails, ROLLBACK in _transaction
         # takes this with it, leaving the database untouched (design
