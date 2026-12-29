@@ -24,6 +24,7 @@ The engine is Chromium unless HR_BROWSER says otherwise, for a run in Safari's:
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import os
 import re
@@ -37,7 +38,7 @@ from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 import pytest
 
 from hr_fakes import SEED_TIMESTAMPS, FakeAdapter
-from hr_models import Quality, SensorTraits, SensorType
+from hr_models import HealthReport, Quality, SensorTraits, SensorType
 
 BROWSER = os.environ.get("HR_BROWSER", "chromium")
 
@@ -1736,39 +1737,140 @@ class TestRestoreSelected:
         assert sorted(adapter.states[950 + i][2] for i in range(4)) == ["1.0", "1.0", "9.0", "9.0"]
 
 
+@contextlib.contextmanager
+def _onboarding_page(fresh_app: Any) -> Iterator[Any]:
+    """A browser page on the not-yet-onboarded app, which needs its own server: the
+    shared `page`/`live_server` fixtures are tied to the already-onboarded `app`."""
+    server = make_server("127.0.0.1", 0, fresh_app, handler_class=_QuietHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with sync_playwright() as playwright:
+            browser = getattr(playwright, BROWSER).launch()
+            page = browser.new_page()
+            page.goto(f"http://127.0.0.1:{server.server_port}", wait_until="networkidle")
+            assert page.url.endswith("/onboarding")
+            try:
+                yield page
+            finally:
+                browser.close()
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+
+
 class TestOnboarding:
     def test_the_wizard_gates_on_backup_and_connection(self, fresh_app: Any) -> None:
-        server = make_server("127.0.0.1", 0, fresh_app, handler_class=_QuietHandler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        base = f"http://127.0.0.1:{server.server_port}"
-        try:
-            with sync_playwright() as playwright:
-                browser = getattr(playwright, BROWSER).launch()
-                page = browser.new_page()
+        with _onboarding_page(fresh_app) as page:
+            finish = page.locator("#finish")
+            expect(finish).to_be_disabled()
 
-                page.goto(base, wait_until="networkidle")
-                assert page.url.endswith("/onboarding")
+            # The backup acknowledgement alone is not enough.
+            page.check("#backup-ack")
+            expect(finish).to_be_disabled()
 
-                finish = page.locator("#finish")
-                expect(finish).to_be_disabled()
+            page.click("#test-connection")
+            expect(page.locator("#connection-status")).to_contain_text("Connected")
+            expect(finish).to_be_enabled()
 
-                # The backup acknowledgement alone is not enough.
-                page.check("#backup-ack")
-                expect(finish).to_be_disabled()
+            page.click("#finish")
+            page.wait_for_load_state("networkidle")
+            expect(page.locator("h1")).to_have_text("Entities")
 
-                page.click("#test-connection")
-                expect(page.locator("#connection-status")).to_contain_text("Connected")
-                expect(finish).to_be_enabled()
+    def test_a_passing_connection_test_shows_what_was_checked(self, fresh_app: Any) -> None:
+        with _onboarding_page(fresh_app) as page:
+            page.click("#test-connection")
+            detail = page.locator("#health-detail")
+            expect(detail).to_contain_text("10.11.6-MariaDB")
+            expect(detail).to_contain_text("48")
+            expect(detail).to_contain_text("May write")
+            expect(detail).to_contain_text("yes")
 
-                page.click("#finish")
-                page.wait_for_load_state("networkidle")
-                expect(page.locator("h1")).to_have_text("Entities")
+    def test_a_failed_check_is_explained_and_keeps_the_button_locked(
+        self, fresh_app: Any, adapter: FakeAdapter
+    ) -> None:
+        adapter.health = HealthReport(
+            connected=True,
+            schema_version=20,
+            server_version="10.11.6-MariaDB",
+            errors=["Recorder schema 20 is too old."],
+            warnings=["The recorder is busy."],
+        )
+        with _onboarding_page(fresh_app) as page:
+            page.check("#backup-ack")
+            page.click("#test-connection")
 
-                browser.close()
-        finally:
-            server.shutdown()
-            thread.join(timeout=5)
+            expect(page.locator("#connection-status")).to_contain_text("Checks failed")
+            expect(page.locator("#health-detail .notice.error")).to_have_text(
+                "Recorder schema 20 is too old."
+            )
+            expect(page.locator("#health-detail .notice.warn")).to_have_text(
+                "The recorder is busy."
+            )
+            expect(page.locator("#finish")).to_be_disabled()
+            expect(page.locator("#test-connection")).to_be_enabled()
+
+    def test_an_unreachable_server_is_reported_and_keeps_the_button_locked(
+        self, fresh_app: Any
+    ) -> None:
+        with _onboarding_page(fresh_app) as page:
+            page.route("**/api/health", lambda route: route.abort())
+            page.check("#backup-ack")
+            page.click("#test-connection")
+
+            expect(page.locator("#health-detail .notice.error")).to_be_visible()
+            expect(page.locator("#finish")).to_be_disabled()
+            expect(page.locator("#test-connection")).to_be_enabled()
+
+    def test_a_refused_finish_says_why_and_can_be_retried(self, fresh_app: Any) -> None:
+        with _onboarding_page(fresh_app) as page:
+            page.check("#backup-ack")
+            page.click("#test-connection")
+            expect(page.locator("#finish")).to_be_enabled()
+
+            page.route(
+                "**/api/onboarding",
+                lambda route: route.fulfill(
+                    status=500,
+                    content_type="application/json",
+                    body='{"error": "Could not create the audit table."}',
+                ),
+            )
+            page.click("#finish")
+
+            expect(page.locator("#toast")).to_contain_text("Could not create the audit table.")
+            expect(page.locator("#finish")).to_be_enabled()
+            assert page.url.endswith("/onboarding")
+
+    def test_the_dashboard_yaml_can_be_copied(self, fresh_app: Any) -> None:
+        with _onboarding_page(fresh_app) as page:
+            page.evaluate(
+                """() => {
+                    window.__copied = null;
+                    Object.defineProperty(navigator, 'clipboard', {
+                        configurable: true,
+                        value: { writeText: async (text) => { window.__copied = text; } },
+                    });
+                }"""
+            )
+            page.click("#copy-yaml")
+
+            expect(page.locator("#toast")).to_contain_text("YAML copied")
+            copied = page.evaluate("window.__copied")
+            assert copied == page.inner_text("#card-yaml")
+            assert "type: iframe" in copied
+
+    def test_a_blocked_clipboard_tells_the_user_to_copy_by_hand(self, fresh_app: Any) -> None:
+        with _onboarding_page(fresh_app) as page:
+            page.evaluate(
+                """() => Object.defineProperty(navigator, 'clipboard', {
+                    configurable: true,
+                    value: { writeText: async () => { throw new Error('blocked'); } },
+                })"""
+            )
+            page.click("#copy-yaml")
+
+            expect(page.locator("#toast")).to_contain_text("Copy failed")
 
 
 class TestEmptyRange:

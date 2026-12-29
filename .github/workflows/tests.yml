@@ -203,9 +203,9 @@ jobs:
           .venv-check/bin/python dev/seed_recorder.py --postgres-dsn postgresql://hatest:hatest@127.0.0.1:5442/ha_test
 
       - name: Run the whole suite against the databases
-        # With every backend present the suite reaches about 94% (the pytest job,
+        # With every backend present the suite reaches about 96% (the pytest job,
         # which skips the database tests, about 52%). The floor sits just under.
-        run: .venv-check/bin/python -m pytest -n auto --dist=loadscope --cov=app --cov-report=term-missing --cov-fail-under=92
+        run: .venv-check/bin/python -m pytest -n auto --dist=loadscope --cov=app --cov-report=term-missing --cov-fail-under=95
 
   docker:
     name: App image builds
