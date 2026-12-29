@@ -185,3 +185,52 @@ class TestShortTermIsNotImportable:
                 unit_class=meta["unit_class"],
                 stats=[{"start_ts": not_an_hour, "mean": 1.0}],
             )
+
+
+def _totals(db: Any, table: str, metadata_id: int) -> dict[float, float]:
+    with db.cursor() as cur:
+        cur.execute(
+            f"SELECT start_ts, sum FROM {table} WHERE metadata_id = %s ORDER BY start_ts",
+            (metadata_id,),
+        )
+        return {float(r["start_ts"]): float(r["sum"]) for r in cur.fetchall()}
+
+
+def test_adjusting_a_total_moves_it_and_everything_later(
+    client: HomeAssistantClient, db: Any
+) -> None:
+    with db.cursor() as cur:
+        cur.execute(
+            "SELECT id, unit_of_measurement AS unit FROM statistics_meta "
+            "WHERE statistic_id = 'sensor.dev_energy'"
+        )
+        meta = cur.fetchone()
+    assert meta, "start dev/ha_core.sh and let it compile statistics first"
+    short_before = _totals(db, "statistics_short_term", meta["id"])
+    assert len(short_before) >= 2, "needs two 5-minute rows: wait ten minutes"
+    start = max(short_before)
+    hour = bucket_start(start, HOURLY_SECONDS)
+    hourly_before = _totals(db, "statistics", meta["id"])
+
+    def shift(amount: float, expected: float) -> None:
+        client.adjust_sum_statistics(
+            statistic_id="sensor.dev_energy", start_ts=start, adjustment=amount, unit=meta["unit"]
+        )
+        deadline = time.time() + APPLY_TIMEOUT
+        while _totals(db, "statistics_short_term", meta["id"])[start] != pytest.approx(expected):
+            assert time.time() < deadline, "Home Assistant did not apply the adjustment"
+            time.sleep(0.5)
+
+    shift(1000.0, short_before[start] + 1000.0)
+    try:
+        short = _totals(db, "statistics_short_term", meta["id"])
+        for ts, total in short_before.items():
+            assert short[ts] == pytest.approx(total + (1000.0 if ts >= start else 0.0))
+        hourly = _totals(db, "statistics", meta["id"])
+        for ts, total in hourly_before.items():
+            assert hourly[ts] == pytest.approx(total + (1000.0 if ts >= hour else 0.0))
+    finally:
+        shift(-1000.0, short_before[start])
+    assert _totals(db, "statistics_short_term", meta["id"])[start] == pytest.approx(
+        short_before[start]
+    )

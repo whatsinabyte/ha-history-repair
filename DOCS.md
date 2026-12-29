@@ -82,6 +82,8 @@ can be written to.
 **3. Where to find it.** The app appears in your sidebar. Prefer it on a
 dashboard instead? The embed YAML is shown with a copy button.
 
+![The onboarding page](https://raw.githubusercontent.com/whatsinabyte/ha-history-repair/main/screenshots/onboarding-desktop-light.png)
+
 Finishing onboarding creates one new table, `state_corrections`, for the
 audit trail. Nothing else about your recorder database changes.
 
@@ -89,25 +91,84 @@ audit trail. Nothing else about your recorder database changes.
 
 ## Correcting a value
 
-**Find the sensor.** The entity list shows everything with recorded history.
-Filter by entity ID, or by type (Measurement/Counter/Unknown — see [Counter
-and energy sensors](#counter-and-energy-sensors) below for what that means),
-and sort by entity, last updated, or how many corrections it already has.
+**Find the sensor.** The first screen lists **possible problems** over the last
+7, 30 or 90 days, each with its reason. First come values that cannot be true
+for what the sensor measures (humidity above 100 %, a temperature below absolute
+zero) and codes devices send when a reading fails (-999, 65535, and -127 for
+temperature). The limits are deliberately wide, and counters are not checked
+this way. After them come values far outside the sensor's usual range, most
+extreme first. "Usual" is judged two ways, and either is enough: from all but
+the highest and lowest 2 % of hours, and, for a sensor whose readings vary most
+of the time, from the middle half of the hours. The second still works when a
+sensor has been wrong for days. A sensor can be listed up to three times, once
+for each separate stretch. Problems that cannot be true come first. Values that are merely far from a
+sensor's usual range wait behind **Also unusual**. **Not a problem** accepts a
+level for that sensor, from zero up to the value listed, and stops listing
+anything within it; reset it under **Accepted levels**.
 
-**Look at the data.** Open the entity and pick a range — 24 hours, 7 days, or
-30 days. The graph plots the recorded values. A point that's already been
-corrected is drawn larger and in a different colour; hovering it shows both
-the corrected and the original value.
+![Possible problems above the list of sensors](https://raw.githubusercontent.com/whatsinabyte/ha-history-repair/main/screenshots/overview-desktop-light.png)
 
-**Or let the app point one out.** Likely outliers are flagged
-automatically — a spike, a sensor stuck at one value, a meter jumping and
-dropping straight back. The **sensitivity** slider controls how aggressively:
-lower catches more candidates, including borderline ones; higher flags only
-the most extreme. A flag is only ever a suggestion — nothing changes until
-you click the point yourself and save.
+Choosing a sensor's name opens it under that row, with the graph around that
+hour shaded. **Close**, or the Escape key, folds it again. For a counter, a graph of the change per hour in its running total
+comes first: that is what the scan judged, and a jump there need not show in the
+readings. The scan
+reads the hourly statistics, so it covers every sensor at once, but it misses a
+mild error that stays within a sensor's usual range, and sensors without
+statistics. Hours from before a sensor's oldest reading are left out: they
+could not be corrected.
 
-**Correct the point.** Click it — flagged or not. The panel shows when it
-was recorded and what it currently reads. Enter the right value, pick why the
+The scan runs when the app starts, and its result is kept, so moving between
+screens does not repeat it. A sensor you correct or restore is looked at again
+straight away. A result older than ten minutes is still shown at once while a
+new one is made, so what Home Assistant has recorded in the meantime appears the
+next time you open the list. The app's log says how long each part of the scan
+took.
+
+The graph holds up to 100,000 readings, the newest when a range has more. A busy
+sensor's line is thinned to fit the screen, keeping the highest and lowest
+value in each stretch of time; zooming in shows every reading. Readings off the
+edge of the graph are always listed as suspects, one entry for each stretch.
+
+Below it, the entity list shows everything with recorded history. Filter by
+entity ID, or by type (Measurement/Counter/Unknown — see [Counter and energy
+sensors](#counter-and-energy-sensors) below for what that means), and sort by
+entity, last updated, or how many corrections it already has. On a sensor's
+own page, the sidebar (the **Sensors** button on a phone) moves to another one, and
+**All sensors and problems** at its top leads back to the first screen.
+
+![A sensor opened under its row, with suspect readings marked in red](https://raw.githubusercontent.com/whatsinabyte/ha-history-repair/main/screenshots/sensor-desktop-light.png)
+
+**Look at the data.** Pick a range with the buttons — 24 hours, 7 days, or 30 days — or zoom
+between them: spread or pinch two fingers on the graph (or pinch on a
+trackpad), from five minutes up to 30 days. When you came from a listed
+problem and have moved away from its hour, **Back to the listed hour** returns
+to it. The graph
+plots the recorded values. A point that's already been corrected is drawn
+larger and in a different colour; hovering it shows both the corrected and the
+original value. When one impossible value would flatten everything else, it is
+drawn as a triangle on the edge of the graph instead; **Show full scale** puts
+it back where it is.
+
+**Or let the app point one out.** Under the graph, **Suspects** lists the
+likely errors, worst first, each with a proposed replacement taken from the
+readings around it. **Fix** opens it with that value filled in, or, when
+wildly wrong readings sit next to each other, selects the whole stretch (see
+[Correcting a whole range at once](#correcting-a-whole-range-at-once)). Saving
+moves on to the next one. The **Suspects shown** slider, from **More** to **Fewer**, controls how much is
+listed: toward More it includes borderline ones. It does not change the problem
+list on the first screen. A sensor that changes
+quickly by nature (solar power under passing clouds) will list ordinary
+readings too. Nothing changes until you save.
+
+On a phone, the explanations about counters and statistics sit behind the **ⓘ**
+buttons, and the suspects slider and full scale behind **⚙**. Reason and note are under
+**Reason and note** in the correction form.
+
+![The correction panel](https://raw.githubusercontent.com/whatsinabyte/ha-history-repair/main/screenshots/correct-desktop-light.png)
+
+**Correct the point.** Use **Fix**, or click any reading on the graph, suspect or not. The panel shows when it
+was recorded and what it currently reads. Enter the right value (a decimal comma is
+fine; it is saved as a point), pick why the
 original was wrong, and add a note if you like:
 
 | Reason | Use when |
@@ -145,11 +206,20 @@ to the database at that exact moment. Wait a second and retry.
 ## Correcting a whole range at once
 
 Several bad readings in a row — a WiFi outage that produced a dozen of them,
-not just one — don't need correcting individually. Click **Correct a
-range**, then drag across the affected stretch of the graph.
+not just one — don't need correcting individually. There are three ways to
+select them:
 
-A panel shows how many readings are in the range (and how many are already
-corrected and will be left alone), and lets you choose how to fill it:
+- **Fix** on a suspect selects the wildly wrong readings touching it.
+- Click one reading, then **Select more readings**.
+- Click **Correct a range** and drag across the stretch of the graph.
+
+The graph enlarges the selection. **From** and **To** show the first and last
+reading; move either one by 1 (**‹ ›**) or 10 (**« »**) readings, so there is
+no need to aim on the graph. Check the highlighted stretch before saving: a long
+or unusual one may not be picked up in full.
+
+The panel shows how many readings are selected (and how many are already
+corrected and will be left alone), and lets you choose how to fill them:
 
 - **Interpolate** draws a straight line between the last good reading before
   the range and the first good one after it, and places each corrected
@@ -171,10 +241,20 @@ instead.
 
 ## Undoing a correction
 
+![The Corrections page](https://raw.githubusercontent.com/whatsinabyte/ha-history-repair/main/screenshots/audit-desktop-light.png)
+
 Every correction can be undone, from the corrections list or from the point
 itself on the graph. Restore puts the original value back and marks the
 correction as restored — it stays in the list as a record rather than
 disappearing.
+
+On the **Corrections** page, tick the corrections to undo and press **Restore
+selected**. Readings saved together, such as a range, share one tick box;
+**Show** lists them so you can pick some. The filter narrows the list by sensor,
+reason, note, date or value, and **Select all filtered** then ticks just what it
+shows (ticks on rows the filter hides are dropped). The page lists the newest
+500 corrections. A correction that can no longer be restored is left as it is
+and reported, without holding back the others.
 
 Restore refuses if the row no longer holds what this app wrote there.
 That usually means a Home Assistant backup was restored from before the
@@ -234,13 +314,11 @@ is lost, and the app handles it automatically.
 ### Graphing further back than your raw history goes
 
 Ask for a longer range than your recorder keeps raw readings for (10 days by
-default), and the graph doesn't just stop — it continues using Home
-Assistant's hourly long-term statistics, which are never purged, drawn in a
-different colour with a note explaining what you're looking at. Those points
-can't be corrected: an hourly average has no one true value to put back even
-if it looks wrong, and the original reading behind it is already gone. This
-matches exactly what Home Assistant's own history graph does once your raw
-data runs out.
+default), and the graph says where the readings end. **Show hourly averages**
+continues it with Home Assistant's long-term statistics, which are never
+purged, drawn in a different colour. They are for context only: an hourly
+average has no one true value to put back, and the readings behind it are gone,
+so those points can't be corrected.
 
 ## Counter and energy sensors
 
@@ -257,11 +335,32 @@ coefficient of performance) — those are shown as "Measurement" instead, and
 correcting one only touches that single reading, with no running total to
 rewrite and no acknowledgement needed.
 
+A sensor that changed its unit (from kWh to Wh, say) keeps its statistics in
+one unit, and readings are converted to it when totals are recalculated. The
+graph and the correction panel still show each reading as it was recorded, so
+type a new value in the same unit as the readings around it.
+
 **Before you save, the panel shows the scope** — how many statistics rows
 the correction will rewrite — and asks you to tick a box confirming you
 understand before it lets you proceed. For a reading from months ago on a
 long-running meter, that can be thousands of rows; it's still one atomic
 transaction, and still fully reversible.
+
+**Sensors calculated from each other** are listed under **The chain for this
+hour**: what each one did in that hour, so you can see where a jump starts.
+For the
+listed hour it also suggests where the jump starts, by comparing the sizes and
+whether the power readings could have added that much; check it before acting.
+Home Assistant never recalculates history down a chain, so repair each sensor
+that shows the fault, starting at the highest. Template sensors and automations
+don't record what they read, so a chain stops there.
+
+**A total can be wrong while every reading is right.** Open the
+problem, or tap another bar in the graph of the change per hour, type what that
+hour should have added, and choose **Adjust this total**. Home Assistant makes
+the change, to that hour and every later total, so this needs its API. Undo it
+under **Total adjustments** on the Corrections page. A later correction of a
+reading keeps it: only the corrected slot and the next are worked out again.
 
 **Undoing a counter correction** puts the original reading back and
 recalculates the running total again from there, rather than replaying

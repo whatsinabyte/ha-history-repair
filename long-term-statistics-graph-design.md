@@ -9,6 +9,9 @@ backfilled point. This should become a numbered addendum to
 `ha-history-repair-design.md` and a new section of `ARCHITECTURE.md`;
 until then it lives here on its own.
 
+Since then the backfilled points are hidden by default, behind a **Show hourly
+averages** button: nothing in them can be corrected.
+
 ## The problem, precisely
 
 Home Assistant's own recorder purges raw `states` rows after

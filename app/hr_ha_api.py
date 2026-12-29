@@ -182,6 +182,35 @@ class HomeAssistantClient:
             connection.close()
         return None
 
+    def adjust_sum_statistics(
+        self, *, statistic_id: str, start_ts: float, adjustment: float, unit: str | None
+    ) -> None:
+        """Shift every running total from `start_ts` on by `adjustment`.
+
+        Home Assistant queues the change, so it shows a moment after this
+        returns. There is no SQL fallback: a failure means nothing was done.
+        """
+        connection = self._connect()
+        try:
+            result = self._send(
+                connection,
+                {
+                    "type": "recorder/adjust_sum_statistics",
+                    "statistic_id": statistic_id,
+                    "start_time": _to_iso(start_ts),
+                    "adjustment": adjustment,
+                    "adjustment_unit_of_measurement": unit,
+                },
+            )
+        finally:
+            connection.close()
+
+        if not result.get("success"):
+            error = result.get("error", {})
+            raise HomeAssistantApiError(
+                f"Home Assistant refused the adjustment: {error.get('code')} {error.get('message')}"
+            )
+
     def import_statistics(
         self,
         *,

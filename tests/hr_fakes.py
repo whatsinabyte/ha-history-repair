@@ -16,10 +16,13 @@ from hr_db import MAX_BULK_ROWS, ConcurrentModification, DatabaseAdapter, Invali
 from hr_models import (
     BulkCorrectionResult,
     BulkPreview,
+    BulkRestoreResult,
     Correction,
     Entity,
     HealthReport,
+    HourlyExtreme,
     Quality,
+    SensorTraits,
     SensorType,
     StatePoint,
     StateSeries,
@@ -39,6 +42,7 @@ class FakeAdapter(DatabaseAdapter):
     """
 
     def __init__(self) -> None:
+        self.traits: dict[str, SensorTraits] = {}
         self.entities: dict[str, Entity] = {}
         # state_id -> (entity_id, ts, value)
         self.states: dict[int, tuple[str, float, str | None]] = {}
@@ -171,7 +175,12 @@ class FakeAdapter(DatabaseAdapter):
             raise NotFound(f"Unknown entity: {entity_id}") from None
 
     def fetch_states(
-        self, entity_id: str, start_ts: float, end_ts: float, limit: int = 20000
+        self,
+        entity_id: str,
+        start_ts: float,
+        end_ts: float,
+        limit: int = 20000,
+        newest: bool = False,
     ) -> StateSeries:
         active = {
             c.state_id: c
@@ -186,7 +195,7 @@ class FakeAdapter(DatabaseAdapter):
         ordered = sorted(rows, key=lambda r: r[1])
         truncated = len(ordered) > limit
         points: list[StatePoint] = []
-        for state_id, ts, value in ordered[:limit]:
+        for state_id, ts, value in ordered[-limit:] if newest else ordered[:limit]:
             correction = active.get(state_id)
             try:
                 numeric = float(value) if value is not None else None
@@ -247,6 +256,9 @@ class FakeAdapter(DatabaseAdapter):
         start_ts: float,
         mean: float | None = None,
         state: float | None = None,
+        min: float | None = None,
+        max: float | None = None,
+        sum: float | None = None,
     ) -> None:
         """Seed one hourly statistics row, independent of any states rows.
 
@@ -263,6 +275,9 @@ class FakeAdapter(DatabaseAdapter):
                 start_ts=start_ts,
                 mean=mean,
                 state=state,
+                min=min,
+                max=max,
+                sum=sum,
             )
         )
 
@@ -292,6 +307,27 @@ class FakeAdapter(DatabaseAdapter):
             "short_term": len([r for r in self.short_term_rows if r.metadata_id == meta.id]),
             "hourly": len([r for r in self.hourly_rows if r.metadata_id == meta.id]),
         }
+
+    def fetch_sensor_traits(self, entity_id: str | None = None) -> dict[str, SensorTraits]:
+        return {name: traits for name, traits in self.traits.items() if entity_id in (None, name)}
+
+    def fetch_hourly_extremes(
+        self, since_ts: float, entity_id: str | None = None
+    ) -> list[HourlyExtreme]:
+        oldest: dict[str, float] = {}
+        for owner, ts, _ in self.states.values():
+            oldest[owner] = min(ts, oldest.get(owner, ts))
+        names = {m.id: m.statistic_id for m in self.statistics_metadata.values()}
+        rows = [
+            HourlyExtreme(names[r.metadata_id], r.start_ts, r.min, r.max, r.sum)
+            for r in self.hourly_rows
+            if r.start_ts >= since_ts
+            and r.metadata_id in names
+            and names[r.metadata_id] in oldest
+            and r.start_ts > oldest[names[r.metadata_id]] - 3600
+            and entity_id in (None, names[r.metadata_id])
+        ]
+        return sorted(rows, key=lambda r: (r.entity_id, r.start_ts))
 
     def fetch_statistics(
         self,
@@ -378,6 +414,18 @@ class FakeAdapter(DatabaseAdapter):
         )
         self.corrections[correction_id] = restored
         return restored
+
+    def restore_corrections(self, correction_ids: list[int], restored_by: str) -> BulkRestoreResult:
+        entities: set[str] = set()
+        skipped: list[str] = []
+        restored = 0
+        for correction_id in sorted(set(correction_ids), reverse=True):
+            try:
+                entities.add(self.restore_correction(correction_id, restored_by).entity_id)
+                restored += 1
+            except (NotFound, ConcurrentModification) as exc:
+                skipped.append(str(exc))
+        return BulkRestoreResult(restored, sorted(entities), skipped)
 
     def find_orphaned_corrections(self) -> list[Correction]:
         orphaned = []

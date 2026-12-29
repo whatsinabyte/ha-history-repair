@@ -2,7 +2,27 @@
 {% block title %}{{ entity.friendly_name or entity.entity_id }} · History Repair{% endblock %}
 
 {% block content %}
-<div class="card">
+<div class="workspace">
+<nav class="sidebar card" id="sidebar" aria-label="Sensors">
+  <a id="side-overview" href="{{ url_for('index') }}">&larr; All sensors and problems</a>
+  <input type="text" id="side-search" placeholder="Filter by entity id…" autocomplete="off">
+  <div id="side-problems" hidden>
+    <h2>Possible problems</h2>
+    <ul id="side-problem-list"></ul>
+    <button type="button" id="side-unusual" hidden></button>
+  </div>
+  <h2>Sensors</h2>
+  <ul id="side-list"></ul>
+  <p class="muted" id="side-more" hidden></p>
+</nav>
+
+<div class="card workspace-main">
+  <button type="button" id="picker-toggle" aria-controls="sidebar" aria-expanded="false">&#9776; Sensors</button>
+  <div class="row from-list">
+    <a href="{{ url_for('index') }}" id="close-entity" class="link-button">&#10005; Close</a>
+    <span class="muted grow" id="listed-because" hidden></span>
+    <button type="button" id="not-a-problem" hidden>Not a problem</button>
+  </div>
   <div class="spread">
     <div>
       <h1>{{ entity.friendly_name or entity.entity_id }}</h1>
@@ -10,51 +30,58 @@
     </div>
     <div class="row">
       <span class="pill {{ entity.sensor_type }}">{{ entity.sensor_type }}</span>
-      <a href="{{ url_for('index') }}" id="back-to-entities"><button type="button">Back to entities</button></a>
     </div>
   </div>
 
-  {% if is_counter %}
-  <div class="notice warn">
-    <strong>This is a counter.</strong> It has a Sum statistic in Home Assistant
-    (the same "Sum" column shown on Developer Tools → Statistics) — a running
-    total, so correcting one reading also rewrites every total that follows it.
-    You will be shown how many rows that is before anything is saved.
-  </div>
-  {% endif %}
-
+  <div class="about">
   {% if entity.sensor_type == "unknown" %}
-  <div class="notice">
-    <strong>States-only correction.</strong> Home Assistant recorded no
-    statistics for this entity, so there is nothing to keep in sync — a
-    correction here only changes the state value, with no 5-minute or hourly
-    buckets to rebuild.
-  </div>
+  <details class="notice">
+    <summary>ⓘ <strong>States only.</strong> No statistics to keep in sync.</summary>
+    Home Assistant recorded none, so a correction only changes the state value.
+  </details>
   {% elif correctable %}
-  <div class="notice">
-    <strong>Statistics are corrected too.</strong> A correction rebuilds the
-    5-minute and hourly statistics buckets containing the reading, in the same
-    transaction as the reading itself, so statistics graph cards agree with the
-    history graph. Home Assistant also keeps statistics in memory, so
-    <strong>restart Home Assistant</strong> if a statistics card or the energy
-    dashboard still shows the old statistics value.
-  </div>
+  <details class="notice{{ ' warn' if is_counter }}">
+    <summary>ⓘ {% if is_counter %}<strong>Counter.</strong> {% endif %}Statistics are corrected too.</summary>
+    {% if is_counter %}
+    A counter has a running total, so correcting a reading moves every later
+    total. You are shown how many rows first.
+    {% endif %}
+    The 5-minute and hourly statistics are rebuilt with the reading. Restart
+    Home Assistant if a statistics card or the Energy dashboard still shows the
+    old value.
+  </details>
   {% endif %}
+  </div>
 
-  <div class="row" style="margin-bottom: 14px;">
-    <label style="margin: 0;">Range</label>
-    <select id="range" style="width: auto;">
+  <div class="row toolbar" style="margin-bottom: 14px;">
+    <label class="wide" style="margin: 0;">Range</label>
+    <div class="segmented" role="group" aria-label="Range" id="range-buttons">
+      <button type="button" data-range="86400" aria-pressed="false">24 hours</button>
+      <button type="button" data-range="604800" aria-pressed="true">7 days</button>
+      <button type="button" data-range="2592000" aria-pressed="false">30 days</button>
+    </div>
+    <span class="muted" id="zoom-chip" hidden>Zoomed in</span>
+    <select id="range" class="sr-only" aria-label="Range">
       <option value="86400">Last 24 hours</option>
       <option value="604800" selected>Last 7 days</option>
       <option value="2592000">Last 30 days</option>
     </select>
     <button type="button" id="range-prev" title="Earlier">&larr;</button>
     <button type="button" id="range-next" title="Later">&rarr;</button>
+    <button type="button" class="narrow" id="more-toggle" aria-expanded="false" title="Suspects and scale">&#9881;</button>
+    <button type="button" id="to-listed" hidden>Back to the listed hour</button>
     <span class="muted mono" id="range-window"></span>
-    <label style="margin: 0;" title="Lower finds more candidates; higher finds only the most extreme.">Sensitivity</label>
-    <input type="range" id="sensitivity" min="1" max="8" step="0.5" value="3" style="width: 120px;">
-    <span class="muted mono" id="sensitivity-value">3.0</span>
-    <span class="muted" id="point-count"></span>
+    <div class="row extra suspect-control">
+          <label for="sensitivity" style="margin: 0;" title="How many suspects to list under the graph. This does not change the problem list on the first page.">Suspects shown</label>
+      <span class="muted">More</span>
+      <input type="range" id="sensitivity" min="1" max="8" step="0.5" value="3" style="width: 120px;" aria-valuetext="Threshold 3.0">
+      <span class="muted">Fewer</span>
+    </div>
+    <span class="muted extra" id="point-count"></span>
+    <label class="row extra" id="full-scale-row" hidden style="cursor: pointer; margin: 0;">
+      <input type="checkbox" id="full-scale">
+      <span id="full-scale-label">Show full scale</span>
+    </label>
     {% if correctable %}
     <button type="button" id="bulk-toggle">Correct a range</button>
     <span class="muted grow" id="chart-hint" style="text-align: right;">Click a point on the graph to correct it.</span>
@@ -62,11 +89,43 @@
   </div>
 
   <div class="notice warn" id="truncation-notice" hidden></div>
-  <div class="notice" id="backfill-notice" hidden></div>
+  <div class="row averages" id="backfill-notice" hidden>
+    <span class="muted" id="backfill-text"></span>
+    <button type="button" id="backfill-toggle" aria-pressed="false"></button>
+  </div>
   <div class="notice" id="empty-notice" hidden>
     No readings in this range. The sensor may not have reported recently, or
     the recorder may have purged data this old. Try a longer range.
   </div>
+
+  {% if is_counter %}
+  <section id="totals" hidden>
+    <h2>Running total: change per hour</h2>
+    <p id="totals-text" aria-live="polite"></p>
+    <div class="totals-wrap"><canvas id="totals-chart"></canvas></div>
+    <form id="adjust-form" hidden>
+      <p class="muted">Tap a bar for another hour.</p>
+      <div class="field">
+        <label for="adjust-value" id="adjust-label"></label>
+        <input type="text" id="adjust-value" inputmode="decimal" autocomplete="off" required>
+      </div>
+      <label class="row" style="cursor: pointer;">
+        <input type="checkbox" id="adjust-ack">
+        <span>Moves every later total too.</span>
+      </label>
+      <button type="submit" class="primary" id="adjust-save" disabled>Adjust this total</button>
+    </form>
+  </section>
+  {% endif %}
+
+  <section id="chain" hidden>
+    <h2>Chain for this hour</h2>
+    <p class="notice" id="chain-advice" hidden></p>
+    <ul id="chain-list"></ul>
+  </section>
+  {% if is_counter %}
+  <h2 id="readings-heading" hidden>Readings</h2>
+  {% endif %}
 
   <div class="chart-wrap" id="chart-wrap">
     <canvas id="chart"></canvas>
@@ -76,6 +135,16 @@
       <span>Loading…</span>
     </div>
   </div>
+
+  {% if correctable %}
+  <section id="suspects" hidden>
+    <h2>Suspects, worst first</h2>
+    <p class="muted" id="suspects-empty" hidden>Nothing stands out in this range.</p>
+    <ol id="suspect-list"></ol>
+    <button type="button" id="suspects-more" hidden></button>
+  </section>
+  {% endif %}
+</div>
 </div>
 
 <aside class="panel" id="panel" hidden>
@@ -92,8 +161,7 @@
 
   <div id="p-corrected" hidden>
     <div class="notice ok" style="margin-top: 14px;">
-      This point has already been corrected. Restore it to put the original state
-      value back, then correct it again if you need a different state value.
+      Already corrected. Restore it first to give it a different value.
     </div>
     <button type="button" class="danger" id="p-restore">Restore original state value</button>
   </div>
@@ -102,7 +170,11 @@
     <div class="field">
       <label for="p-new">Corrected state value</label>
       <input type="text" id="p-new" inputmode="decimal" autocomplete="off" required>
+      <p class="muted" id="p-new-hint" aria-live="polite" hidden></p>
     </div>
+    <button type="button" id="p-extend">Select more readings</button>
+    <details class="more">
+    <summary>Reason and note</summary>
     <div class="field">
       <label for="p-quality">Why was it wrong?</label>
       <select id="p-quality">
@@ -117,55 +189,60 @@
       <label for="p-note">Note (optional)</label>
       <textarea id="p-note" rows="2" maxlength="255"></textarea>
     </div>
-    <div class="notice warn" id="p-cascade-warning" hidden></div>
+    </details>
+    <div class="notice" id="p-current-warning" hidden>
+      Latest reading: the entity card shows the old value until the device
+      reports again.
+    </div>
+    <div class="panel-actions">
+    <div class="notice warn scope" id="p-cascade-warning" hidden></div>
     <label class="row" id="p-cascade-ack-row" hidden style="cursor: pointer;">
       <input type="checkbox" id="p-cascade-ack">
       <span>I understand this rewrites every later total.</span>
     </label>
-    <div class="notice" id="p-current-warning" hidden>
-      This is the entity's most recent state value. Home Assistant keeps the
-      current state in memory, so the entity card will keep showing the old
-      state value until the next report from the device. History graphs
-      update immediately.
-    </div>
     <!-- Starts disabled so a JS failure/race fails safe (can't save) rather
          than unsafe (saves without the cascade being acknowledged) — select()
          in entity.js always sets the correct state explicitly once it runs,
          including re-enabling this for a non-counter point. -->
     <button type="submit" class="primary" id="p-save" disabled>Save correction</button>
+    </div>
   </form>
 </aside>
 
 <aside class="panel" id="bulk-panel" hidden>
   <div class="spread">
-    <h2 style="margin: 0;">Correct a range</h2>
+    <h2 style="margin: 0;">Correct a range: <span id="bulk-total"></span> <span class="muted">selected</span></h2>
     <button type="button" id="bulk-panel-close">Close</button>
   </div>
 
-  <div class="readout"><span>From</span><span id="bulk-start" class="mono"></span></div>
-  <div class="readout"><span>To</span><span id="bulk-end" class="mono"></span></div>
-  <div class="readout"><span>Rows in range</span><span id="bulk-total" class="mono"></span></div>
+  <div class="edge">
+    <div class="readout"><span>From</span><span id="bulk-start" class="mono"></span></div>
+    <div class="edge-steps"><button type="button" data-edge="start" data-step="-10" aria-label="From 10 earlier">&laquo;</button><button type="button" data-edge="start" data-step="-1" aria-label="From 1 earlier">&lsaquo;</button><button type="button" data-edge="start" data-step="1" aria-label="From 1 later">&rsaquo;</button><button type="button" data-edge="start" data-step="10" aria-label="From 10 later">&raquo;</button></div>
+  </div>
+  <div class="edge">
+    <div class="readout"><span>To</span><span id="bulk-end" class="mono"></span></div>
+    <div class="edge-steps"><button type="button" data-edge="end" data-step="-10" aria-label="To 10 earlier">&laquo;</button><button type="button" data-edge="end" data-step="-1" aria-label="To 1 earlier">&lsaquo;</button><button type="button" data-edge="end" data-step="1" aria-label="To 1 later">&rsaquo;</button><button type="button" data-edge="end" data-step="10" aria-label="To 10 later">&raquo;</button></div>
+  </div>
   <div class="readout" id="bulk-skip-row" hidden>
     <span>Already corrected (skipped)</span><span id="bulk-skip" class="mono"></span>
   </div>
 
   <form id="bulk-form" style="margin-top: 16px;">
-    <div class="field">
-      <label for="bulk-strategy">How should the range be filled?</label>
-      <select id="bulk-strategy">
-        <option value="interpolate">Interpolate — a smooth line between the readings just outside the range</option>
-        <option value="constant">One value — replace every reading with the same state value</option>
-      </select>
-    </div>
+    <fieldset class="field choice" id="bulk-strategy">
+      <legend class="wide">Fill with</legend>
+      <label><input type="radio" name="strategy" value="interpolate" checked><span>Interpolate</span></label>
+      <label><input type="radio" name="strategy" value="constant"><span>One value</span></label>
+    </fieldset>
     <div class="field" id="bulk-value-field" hidden>
       <label for="bulk-value">State value</label>
       <input type="text" id="bulk-value" inputmode="decimal" autocomplete="off">
+      <p class="muted" id="bulk-value-hint" aria-live="polite" hidden></p>
     </div>
     <div class="notice" id="bulk-interpolate-notice" hidden>
-      Interpolation is not possible for this range — it needs a numeric reading
-      on both sides of it. Choose a range with data before and after it, or use
-      a single state value instead.
+      Interpolation needs a numeric reading on both sides of the range.
     </div>
+    <details class="more">
+    <summary>Reason and note</summary>
     <div class="field">
       <label for="bulk-quality">Why was it wrong?</label>
       <select id="bulk-quality">
@@ -180,13 +257,17 @@
       <label for="bulk-note">Note (optional)</label>
       <textarea id="bulk-note" rows="2" maxlength="255"></textarea>
     </div>
-    <div class="notice warn" id="bulk-cascade-warning" hidden></div>
+    </details>
+    <div class="panel-actions">
+    <div class="notice warn scope" id="bulk-cascade-warning" hidden></div>
     <label class="row" id="bulk-cascade-ack-row" hidden style="cursor: pointer;">
       <input type="checkbox" id="bulk-cascade-ack">
       <span>I understand this rewrites every later total.</span>
     </label>
+    <p class="muted" id="bulk-why" aria-live="polite" hidden></p>
     <!-- Same fail-safe reasoning as p-save above. -->
     <button type="submit" class="primary" id="bulk-save" disabled>Correct this range</button>
+    </div>
   </form>
 </aside>
 {% endblock %}
@@ -201,4 +282,5 @@
   window.HR_IS_COUNTER = {{ is_counter|tojson }};
 </script>
 <script src="{{ url_for('static', filename='entity.js') }}"></script>
+<script src="{{ url_for('static', filename='sidebar.js') }}"></script>
 {% endblock %}

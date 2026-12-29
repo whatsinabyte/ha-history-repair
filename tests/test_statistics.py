@@ -18,6 +18,8 @@ import pytest
 from hypothesis import assume, example, given
 from hypothesis import strategies as st
 
+from hr_adjustments import start_of_jump
+from hr_chain import Advice, Hour, advise, chain_of
 from hr_models import StatePoint, StatisticsRow
 from hr_statistics import (
     HOURLY_SECONDS,
@@ -25,11 +27,14 @@ from hr_statistics import (
     CounterBucket,
     MeasurementBucket,
     Reading,
+    affected_by,
     backfill_from_statistics,
     bucket_start,
     cascade_sums,
+    convert_unit,
     is_reset,
     recompute_short_term,
+    shift_totals,
     summarise_hourly,
     time_weighted_mean,
 )
@@ -474,3 +479,125 @@ class TestBackfillFromStatistics:
         result = backfill_from_statistics([], rows, is_counter=False)
         assert result[0].numeric_value is None
         assert result[0].value is None
+
+
+class TestConvertUnit:
+    @pytest.mark.parametrize(
+        ("value", "unit", "wanted", "expected"),
+        [
+            (3.443292, "kWh", "Wh", 3443.292),
+            (3443.292, "Wh", "kWh", 3.443292),
+            (1.5, "kW", "W", 1500.0),
+            (212.0, "°F", "°C", 100.0),
+            (7.0, None, "Wh", 7.0),
+            (7.0, "Wh", None, 7.0),
+        ],
+    )
+    def test_into_the_statistics_unit(
+        self, value: float, unit: str | None, wanted: str | None, expected: float
+    ) -> None:
+        assert convert_unit(value, unit, wanted) == pytest.approx(expected)
+
+    def test_units_with_nothing_in_common_are_refused(self) -> None:
+        with pytest.raises(ValueError, match="cannot convert"):
+            convert_unit(1.0, "°C", "Wh")
+
+
+class TestStartOfJump:
+    """Where the totals are shifted from, so the 5-minute chain stays level."""
+
+    @staticmethod
+    def _rows(*totals: float) -> list[StatisticsRow]:
+        return [
+            StatisticsRow(
+                id=i,
+                metadata_id=1,
+                start_ts=3300.0 + 300 * i,
+                mean=None,
+                state=None,
+                min=None,
+                max=None,
+                sum=total,
+            )
+            for i, total in enumerate(totals)
+        ]
+
+    def test_the_step_being_taken_away(self) -> None:
+        rows = self._rows(10, 11, 12, 5012, 5013)
+        assert start_of_jump(rows, 3600.0, -5000.0) == 4200.0
+
+    def test_the_hour_when_no_step_goes_that_way(self) -> None:
+        assert start_of_jump([], 3600.0, -5000.0) == 3600.0
+
+
+class TestChainOf:
+    def test_side_branches_are_included(self) -> None:
+        sources = {
+            "sensor.integral": "sensor.power",
+            "sensor.daily": "sensor.integral",
+            "sensor.monthly": "sensor.integral",
+            "sensor.other": None,
+        }
+        assert chain_of("sensor.daily", sources) == [
+            ("sensor.power", 0),
+            ("sensor.integral", 1),
+            ("sensor.daily", 2),
+            ("sensor.monthly", 2),
+        ]
+
+    def test_sensors_reading_each_other_do_not_loop(self) -> None:
+        chain = chain_of("sensor.a", {"sensor.a": "sensor.b", "sensor.b": "sensor.a"})
+        assert sorted(sensor for sensor, _ in chain) == ["sensor.a", "sensor.b"]
+
+
+class TestAdvise:
+    POWER = Hour("sensor.power", "W", peak=900.0)
+
+    @staticmethod
+    def _path(integral: float, daily: float, power: Hour = POWER) -> list[Hour]:
+        return [
+            power,
+            Hour("sensor.integral", "Wh", change=integral),
+            Hour("sensor.daily", "Wh", change=daily),
+        ]
+
+    def test_a_jump_only_in_the_meter_starts_there(self) -> None:
+        advice = advise(self._path(3.0, 6886.0))
+        assert advice == Advice("sensor.daily", "starts_here")
+
+    def test_a_jump_the_power_cannot_explain_starts_at_the_integral(self) -> None:
+        advice = advise(self._path(145000.0, 145874.0))
+        assert advice == Advice("sensor.integral", "starts_here")
+
+    def test_power_large_enough_is_to_be_checked_first(self) -> None:
+        advice = advise(self._path(800.0, 810.0))
+        assert advice == Advice("sensor.power", "check_readings")
+
+    def test_nothing_comparable_above(self) -> None:
+        advice = advise(self._path(800.0, 810.0, Hour("sensor.power", "°C", peak=20.0)))
+        assert advice == Advice("sensor.integral", "cannot_tell")
+
+    def test_units_are_compared_like_for_like(self) -> None:
+        path = [
+            Hour("sensor.integral", "kWh", change=145.874),
+            Hour("sensor.daily", "Wh", change=145874.0),
+        ]
+        assert advise(path) == Advice("sensor.integral", "starts_here")
+
+
+class TestShiftTotals:
+    @staticmethod
+    def _rows(*pairs: tuple[float, float]) -> list[CounterBucket]:
+        return [CounterBucket(300.0 * (i + 1), s, t) for i, (s, t) in enumerate(pairs)]
+
+    def test_only_the_corrected_row_and_the_next_are_worked_out_again(self) -> None:
+        # A spike in the second row, and a 1000 adjustment in the fourth.
+        rows = self._rows((110, 10), (9110, 9010), (120, 9130), (130, 10140))
+        affected = affected_by([r.start_ts for r in rows], frozenset({600.0}), 0.0)
+
+        rebuilt = shift_totals(rows, [110, 115, 120, 130], affected, CounterBucket(0.0, 100, 0.0))
+
+        assert [r.sum for r in rebuilt] == [10, 15, 20, 1030]
+
+    def test_a_purged_corrected_time_still_reaches_the_row_after(self) -> None:
+        assert affected_by([900.0, 1200.0], frozenset({300.0}), 0.0) == [True, False]

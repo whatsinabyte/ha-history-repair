@@ -33,6 +33,10 @@ const HC = {
     return HC.request(path);
   },
 
+  delete(path) {
+    return HC.request(path, { method: 'DELETE' });
+  },
+
   post(path, body) {
     return HC.request(path, { method: 'POST', body: JSON.stringify(body || {}) });
   },
@@ -42,6 +46,12 @@ const HC = {
      default 4s comfortably allows — without borrowing "error" styling's red
      border for something that is not actually an error. */
   toast(message, kind = '', duration = null) {
+    if (window.HR_EMBED) {
+      window.parent.postMessage(
+        { hr: true, type: 'toast', message, kind, duration }, window.location.origin,
+      );
+      return;
+    }
     const el = document.getElementById('toast');
     if (!el) return;
     el.textContent = message;
@@ -107,6 +117,18 @@ const HC = {
     const hasOffset = /[Zz]|[+-]\d\d:\d\d$/.test(iso);
     const ms = Date.parse(hasOffset ? iso : `${iso}Z`);
     return Number.isNaN(ms) ? '—' : HC.formatTime(ms / 1000);
+  },
+
+  /* A write can take seconds, and a button that only greys out looks ignored.
+     Returns the function that puts the button back. */
+  busy(button, label) {
+    const previous = button.innerHTML;
+    button.disabled = true;
+    button.innerHTML = `<span class="spinner small"></span> ${HC.escape(label)}`;
+    return () => {
+      button.innerHTML = previous;
+      button.disabled = false;
+    };
   },
 
   escape(value) {

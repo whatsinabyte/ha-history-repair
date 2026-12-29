@@ -24,6 +24,7 @@ write to states.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import os
 import shutil
 import sqlite3
@@ -34,8 +35,9 @@ from typing import Any
 
 import pytest
 
+import hr_corrections
 from hr_config import SQLiteConfig
-from hr_db import ConcurrentModification, LockTimeout, NotFound
+from hr_db import ConcurrentModification, InvalidRange, LockTimeout, NotFound
 from hr_models import Quality, SensorType
 from hr_sqlite import SQLiteAdapter
 
@@ -312,7 +314,7 @@ class TestEntityBrowser:
         try:
             cur = conn.cursor()
             cur.execute(
-                "SELECT sa.attributes_id FROM states s "
+                "SELECT sa.attributes_id, sa.shared_attrs FROM states s "
                 "JOIN states_meta sm ON s.metadata_id = sm.metadata_id "
                 "JOIN state_attributes sa ON s.attributes_id = sa.attributes_id "
                 "WHERE sm.entity_id = ? LIMIT 1",
@@ -335,10 +337,8 @@ class TestEntityBrowser:
             conn = sqlite3.connect(db._path)
             try:
                 conn.execute(
-                    "UPDATE state_attributes SET shared_attrs = "
-                    '\'{"friendly_name": "Living Room Temperature"}\' '
-                    "WHERE attributes_id = ?",
-                    (row[0],),
+                    "UPDATE state_attributes SET shared_attrs = ? WHERE attributes_id = ?",
+                    (row[1], row[0]),
                 )
                 conn.commit()
             finally:
@@ -412,6 +412,15 @@ class TestFetchStates:
         series = db.fetch_states(TEMPERATURE, 0, entity.last_updated_ts + 1, limit=100_000)
         assert series.truncated is False
         assert len(series.points) > 100
+
+
+class TestNewestReadings:
+    def test_a_cut_off_range_keeps_the_latest_oldest_first(self, db: SQLiteAdapter) -> None:
+        every = db.fetch_states(TEMPERATURE, 0, 2_000_000_000, limit=100_000)
+        cut = db.fetch_states(TEMPERATURE, 0, 2_000_000_000, limit=10, newest=True)
+
+        assert cut.truncated is True
+        assert [p.state_id for p in cut.points] == [p.state_id for p in every.points[-10:]]
 
 
 class TestApplyCorrection:
@@ -1530,5 +1539,405 @@ class TestBulkCorrectionIntegration:
             hourly = db.fetch_statistics(meta.id, 0, 2_000_000_000)
             assert hourly
             assert float(hourly[-1].sum) < 1000.0
+        finally:
+            _delete_bulk_test_entity(config, entity_id)
+
+    def test_a_counter_range_ends_up_the_same_as_one_reading_at_a_time(
+        self, db: SQLiteAdapter
+    ) -> None:
+        """A range rebuilds the running totals once; the result must not differ."""
+        metadata = db.get_statistics_metadata(ENERGY)
+        assert metadata is not None
+
+        def totals() -> list[float]:
+            with db._cursor() as cur:
+                return [
+                    float(number)
+                    for short_term in (True, False)
+                    for row in db._statistics_with(
+                        cur, metadata.id, 0, 2_000_000_000, short_term=short_term
+                    )
+                    for number in (row.start_ts, row.state or 0.0, row.sum or 0.0)
+                ]
+
+        points = db.fetch_states(ENERGY, 0, 2_000_000_000, limit=5000).points[100:130]
+        untouched = totals()
+
+        result = db.apply_bulk_correction(
+            entity_id=ENERGY,
+            start_ts=points[0].ts,
+            end_ts=points[-1].ts + 0.5,
+            strategy="interpolate",
+            value=None,
+            quality=Quality.SPIKE,
+            note=None,
+            created_by="pytest",
+        )
+        assert result.applied == len(points)
+        as_a_range = totals()
+        written = {
+            p.state_id: p.value
+            for p in db.fetch_states(ENERGY, points[0].ts, points[-1].ts + 0.5).points
+        }
+        for correction_id in result.correction_ids:
+            db.restore_correction(correction_id, "pytest")
+        assert totals() == pytest.approx(untouched)
+
+        # Restoring the lot at once rebuilds once, to the same result.
+        again = db.apply_bulk_correction(
+            entity_id=ENERGY,
+            start_ts=points[0].ts,
+            end_ts=points[-1].ts + 0.5,
+            strategy="interpolate",
+            value=None,
+            quality=Quality.SPIKE,
+            note=None,
+            created_by="pytest",
+        )
+        outcome = db.restore_corrections(again.correction_ids + result.correction_ids[:1], "x")
+        assert outcome.restored == len(points)
+        assert len(outcome.skipped) == 1  # restored before
+        assert totals() == pytest.approx(untouched)
+
+        for point in points:
+            value = written[point.state_id]
+            assert value is not None
+            db.apply_correction(
+                entity_id=ENERGY,
+                state_id=point.state_id,
+                expected_original=point.value,
+                new_value=value,
+                quality=Quality.SPIKE,
+                note=None,
+                created_by="pytest",
+                recompute_statistics=True,
+            )
+
+        assert as_a_range != pytest.approx(untouched)
+        assert totals() == pytest.approx(as_a_range)
+
+
+class TestHourlyExtremes:
+    def test_reads_every_statistic_grouped_and_in_time_order(self, db: SQLiteAdapter) -> None:
+        rows = db.fetch_hourly_extremes(0.0)
+        keys = [(r.entity_id, r.start_ts) for r in rows]
+        assert keys and keys == sorted(keys)
+        temperature = [r for r in rows if r.entity_id == TEMPERATURE]
+        assert min(r.min for r in temperature if r.min is not None) == -2000.0
+        assert all(r.sum is not None for r in rows if r.entity_id == ENERGY)
+
+    def test_a_later_start_returns_nothing(self, db: SQLiteAdapter) -> None:
+        assert db.fetch_hourly_extremes(4_000_000_000.0) == []
+
+
+class TestRestoringAMeasurement:
+    """Restoring must leave the statistics matching the states."""
+
+    @staticmethod
+    def _fix(db: SQLiteAdapter, point: Any) -> Any:
+        return hr_corrections.apply(
+            db,
+            entity_id=TEMPERATURE,
+            state_id=point.state_id,
+            expected_original=point.value,
+            new_value="99.0",
+            quality="spike",
+            note=None,
+            created_by="pytest",
+        )
+
+    @staticmethod
+    def _statistics(db: SQLiteAdapter, ts: float) -> list[float]:
+        metadata = db.get_statistics_metadata(TEMPERATURE)
+        assert metadata is not None
+        hour = ts - ts % 3600
+        with db._cursor() as cur:
+            return [
+                float(number)
+                for short_term in (True, False)
+                for row in db._statistics_with(
+                    cur, metadata.id, hour, hour + 7200, short_term=short_term
+                )
+                for number in (row.mean or 0.0, row.min or 0.0, row.max or 0.0)
+            ]
+
+    def test_another_correction_in_the_hour_stays_in_the_statistics(
+        self, db: SQLiteAdapter
+    ) -> None:
+        points = db.fetch_states(TEMPERATURE, 0, 2_000_000_000, limit=5000).points
+        first, second = next(
+            (a, b) for a, b in itertools.pairwise(points[200:]) if a.ts // 3600 == b.ts // 3600
+        )
+        untouched = self._statistics(db, first.ts)
+        older = self._fix(db, first)
+        newer = self._fix(db, second)
+
+        db.restore_correction(older.id, "pytest")
+        assert max(self._statistics(db, first.ts)) == pytest.approx(99.0)
+
+        db.restore_correction(newer.id, "pytest")
+        assert self._statistics(db, first.ts) == pytest.approx(untouched)
+
+    def test_the_following_bucket_is_put_back_too(self, db: SQLiteAdapter) -> None:
+        # The last reading of a 5-minute bucket is carried into the next one.
+        points = db.fetch_states(TEMPERATURE, 0, 2_000_000_000, limit=5000).points
+        last = next(a for a, b in itertools.pairwise(points[200:]) if a.ts // 300 != b.ts // 300)
+        untouched = self._statistics(db, last.ts)
+
+        db.restore_correction(self._fix(db, last).id, "pytest")
+
+        assert self._statistics(db, last.ts) == pytest.approx(untouched)
+
+
+class TestProblemScanCutOff:
+    def test_each_sensor_is_scanned_from_its_own_oldest_reading(self, db: SQLiteAdapter) -> None:
+        """Another sensor reaching further back must not widen this one's scan."""
+        metadata = db.get_statistics_metadata(TEMPERATURE)
+        assert metadata is not None
+        first = db.fetch_states(TEMPERATURE, 0, 2_000_000_000, limit=1).points[0].ts
+        old_hour = (first // 3600 - 100) * 3600
+        with db._transaction() as cur:
+            cur.execute(
+                "INSERT INTO statistics (metadata_id, start_ts, created_ts, mean, min, max) "
+                "VALUES (?, ?, ?, 1, 1, 1)",
+                (metadata.id, old_hour, old_hour),
+            )
+            cur.execute(
+                "INSERT INTO states (state, metadata_id, last_updated_ts) "
+                "SELECT '1', metadata_id, ? FROM states_meta WHERE entity_id = ?",
+                (old_hour - 360000, ENERGY),
+            )
+        try:
+            rows = db.fetch_hourly_extremes(0.0, TEMPERATURE)
+            assert rows and min(r.start_ts for r in rows) > first - 3600
+        finally:
+            with db._transaction() as cur:
+                cur.execute(
+                    "DELETE FROM statistics WHERE metadata_id = ? AND start_ts = ?",
+                    (metadata.id, old_hour),
+                )
+                cur.execute("DELETE FROM states WHERE last_updated_ts = ?", (old_hour - 360000,))
+
+
+class TestSensorTraits:
+    def test_reads_device_class_and_unit_from_the_recorder(self, db: SQLiteAdapter) -> None:
+        traits = db.fetch_sensor_traits()
+        assert traits[TEMPERATURE].device_class == "temperature"
+        assert traits[TEMPERATURE].unit == "°C"
+        assert db.fetch_sensor_traits(ENERGY).keys() == {ENERGY}
+
+
+class TestCounterTotalsStayTrue:
+    """A correction must not move totals by anything but what it corrects."""
+
+    HOUR = 1_780_002_000.0
+
+    def _correct(self, db: SQLiteAdapter, entity_id: str, ts: float, new_value: str) -> None:
+        points = db.fetch_states(entity_id, 0, self.HOUR + 86400).points
+        target = next(p for p in points if p.ts == ts)
+        assert target.state_id is not None and target.value is not None
+        db.apply_correction(
+            entity_id=entity_id,
+            state_id=target.state_id,
+            expected_original=target.value,
+            new_value=new_value,
+            quality=Quality.SPIKE,
+            note=None,
+            created_by="pytest",
+            recompute_statistics=True,
+        )
+
+    def _totals(self, db: SQLiteAdapter, entity_id: str) -> list[float]:
+        meta = db.get_statistics_metadata(entity_id)
+        assert meta is not None
+        rows = db.fetch_statistics(meta.id, 0, 2_000_000_000)
+        return [float(r.sum) for r in rows]  # type: ignore[arg-type]
+
+    def test_a_gap_before_the_correction_keeps_the_earlier_total(
+        self, db: SQLiteAdapter, config: Any
+    ) -> None:
+        entity_id = "sensor.bulk_it_total_after_gap"
+        later = self.HOUR + 3 * 3600
+        readings = [
+            (self.HOUR, "100.0"),
+            (self.HOUR + 300, "150.0"),
+            (later, "160.0"),
+            (later + 300, "170.0"),
+        ]
+        _create_bulk_test_entity(config, entity_id, readings, has_sum=True)
+        try:
+            self._correct(db, entity_id, later, "165.0")
+            assert self._totals(db, entity_id) == pytest.approx([50.0, 70.0])
+        finally:
+            _delete_bulk_test_entity(config, entity_id)
+
+    def test_a_correction_older_than_the_five_minute_history(
+        self, db: SQLiteAdapter, config: Any
+    ) -> None:
+        entity_id = "sensor.bulk_it_total_after_purge"
+        readings = [
+            (self.HOUR, "100.0"),
+            (self.HOUR + 3600, "150.0"),
+            (self.HOUR + 7200, "160.0"),
+            (self.HOUR + 10800, "170.0"),
+        ]
+        _create_bulk_test_entity(config, entity_id, readings, has_sum=True)
+        _purge_short_term(config, entity_id, self.HOUR + 7200)
+        try:
+            self._correct(db, entity_id, self.HOUR + 3600, "155.0")
+            assert self._totals(db, entity_id) == pytest.approx([0.0, 55.0, 60.0, 70.0])
+        finally:
+            _delete_bulk_test_entity(config, entity_id)
+
+    def test_a_reading_in_another_unit_is_converted(self, db: SQLiteAdapter, config: Any) -> None:
+        entity_id = "sensor.bulk_it_total_mixed_units"
+        # Statistics kept in Wh, as compiled; the later readings were reported in kWh.
+        readings = [(self.HOUR, "3000"), (self.HOUR + 300, "3200"), (self.HOUR + 600, "3400")]
+        _create_bulk_test_entity(config, entity_id, readings, has_sum=True)
+        kwh = {self.HOUR + 300: "kWh", self.HOUR + 600: "kWh"}
+        values = {self.HOUR + 300: "3.2", self.HOUR + 600: "3.4"}
+        _set_units(config, entity_id, "Wh", kwh, values)
+        try:
+            self._correct(db, entity_id, self.HOUR + 300, "3.1")
+            assert self._totals(db, entity_id)[-1] == pytest.approx(400.0)
+        finally:
+            _delete_bulk_test_entity(config, entity_id)
+
+    def test_an_unknown_unit_changes_nothing(self, db: SQLiteAdapter, config: Any) -> None:
+        entity_id = "sensor.bulk_it_total_odd_unit"
+        readings = [(self.HOUR, "100.0"), (self.HOUR + 300, "110.0")]
+        _create_bulk_test_entity(config, entity_id, readings, has_sum=True)
+        _set_units(config, entity_id, "Wh", {self.HOUR + 300: "bananas"})
+        try:
+            before = self._totals(db, entity_id)
+            with pytest.raises(InvalidRange):
+                self._correct(db, entity_id, self.HOUR + 300, "105.0")
+            points = db.fetch_states(entity_id, 0, self.HOUR + 86400).points
+            assert [p.value for p in points] == ["100.0", "110.0"]
+            assert self._totals(db, entity_id) == before
+        finally:
+            _delete_bulk_test_entity(config, entity_id)
+
+
+@contextlib.contextmanager
+def _cursor(config: Any) -> Iterator[Any]:
+    conn = sqlite3.connect(config.path)
+    try:
+        yield conn.cursor()
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _set_units(
+    config: Any,
+    entity_id: str,
+    statistics: str,
+    states: dict[float, str],
+    values: dict[float, str] | None = None,
+) -> None:
+    """Give the statistics a unit, and chosen readings their own."""
+    with _cursor(config) as cur:
+        cur.execute(
+            "UPDATE statistics_meta SET unit_of_measurement = ? WHERE statistic_id = ?",
+            (statistics, entity_id),
+        )
+        for ts, unit in states.items():
+            cur.execute(
+                "INSERT INTO state_attributes (hash, shared_attrs) VALUES (?, ?)",
+                (0, f'{{"unit_of_measurement": "{unit}"}}'),
+            )
+            cur.execute("SELECT MAX(attributes_id) AS id FROM state_attributes")
+            row = cur.fetchone()
+            cur.execute(
+                "UPDATE states SET attributes_id = ? WHERE last_updated_ts = ? AND "
+                "metadata_id = (SELECT metadata_id FROM states_meta WHERE entity_id = ?)",
+                (row[0], ts, entity_id),
+            )
+        for ts, value in (values or {}).items():
+            cur.execute(
+                "UPDATE states SET state = ? WHERE last_updated_ts = ? AND metadata_id = "
+                "(SELECT metadata_id FROM states_meta WHERE entity_id = ?)",
+                (value, ts, entity_id),
+            )
+
+
+def _purge_short_term(config: Any, entity_id: str, before_ts: float) -> None:
+    """Drop old 5-minute rows, as Home Assistant's retention does."""
+    with _cursor(config) as cur:
+        cur.execute(
+            "DELETE FROM statistics_short_term WHERE start_ts < ? AND metadata_id = "
+            "(SELECT id FROM statistics_meta WHERE statistic_id = ?)",
+            (before_ts, entity_id),
+        )
+
+
+class TestSensorSource:
+    def test_the_source_attribute_names_the_sensor_read_from(
+        self, db: SQLiteAdapter, config: Any
+    ) -> None:
+        entity_id = "sensor.bulk_it_integral"
+        _create_bulk_test_entity(config, entity_id, [(1_780_002_000.0, "1")], has_sum=True)
+        try:
+            with _cursor(config) as cur:
+                cur.execute(
+                    "INSERT INTO state_attributes (hash, shared_attrs) VALUES (?, ?)",
+                    (0, '{"source": "sensor.power"}'),
+                )
+                cur.execute("SELECT MAX(attributes_id) AS id FROM state_attributes")
+                row = cur.fetchone()
+                cur.execute(
+                    "UPDATE states SET attributes_id = ? WHERE metadata_id = "
+                    "(SELECT metadata_id FROM states_meta WHERE entity_id = ?)",
+                    (row[0], entity_id),
+                )
+            assert db.fetch_sensor_traits(entity_id)[entity_id].source == "sensor.power"
+        finally:
+            _delete_bulk_test_entity(config, entity_id)
+
+
+class TestCorrectionKeepsAdjustments:
+    HOUR = 1_780_002_000.0
+
+    def test_an_adjusted_total_survives_an_earlier_correction_and_its_restore(
+        self, db: SQLiteAdapter, config: Any
+    ) -> None:
+        entity_id = "sensor.bulk_it_adjusted_total"
+        readings = [(self.HOUR + 300 * i, str(100.0 + 10 * i)) for i in range(6)]
+        _create_bulk_test_entity(config, entity_id, readings, has_sum=True)
+        try:
+            meta = db.get_statistics_metadata(entity_id)
+            assert meta is not None
+            # As Home Assistant's "adjust sum" leaves it: totals moved, readings not.
+            with _cursor(config) as cur:
+                for table in ("statistics_short_term", "statistics"):
+                    cur.execute(
+                        f"UPDATE {table} SET sum = sum + 1000 "
+                        "WHERE metadata_id = ? AND start_ts >= ?",
+                        (meta.id, self.HOUR + 1200 if table != "statistics" else self.HOUR),
+                    )
+
+            def totals() -> list[float]:
+                rows = db.fetch_statistics(meta.id, 0, 2_000_000_000, short_term=True)
+                return [float(r.sum) for r in rows]  # type: ignore[arg-type]
+
+            before = totals()
+            points = db.fetch_states(entity_id, 0, self.HOUR + 86400).points
+            target = next(p for p in points if p.ts == self.HOUR + 300)
+            assert target.state_id is not None
+            correction = db.apply_correction(
+                entity_id=entity_id,
+                state_id=target.state_id,
+                expected_original="110.0",
+                new_value="105.0",
+                quality=Quality.SPIKE,
+                note=None,
+                created_by="pytest",
+                recompute_statistics=True,
+            )
+            assert totals() == pytest.approx([0.0, 5.0, 20.0, 30.0, 1040.0, 1050.0])
+
+            db.restore_correction(correction.id, "pytest")
+            assert totals() == pytest.approx(before)
         finally:
             _delete_bulk_test_entity(config, entity_id)

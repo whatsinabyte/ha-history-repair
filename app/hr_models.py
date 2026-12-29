@@ -128,6 +128,20 @@ class StatisticsRow:
 
 
 @dataclass(frozen=True)
+class HourlyExtreme:
+    """What one hour of a sensor's statistics says about its range.
+
+    Measurement sensors carry min and max, counters carry sum.
+    """
+
+    entity_id: str
+    start_ts: float
+    min: float | None
+    max: float | None
+    sum: float | None
+
+
+@dataclass(frozen=True)
 class Correction:
     id: int
     entity_id: str
@@ -153,6 +167,26 @@ class Correction:
     # the original value back.
     dismissed_at: str | None = None
     dismissed_by: str | None = None
+
+
+@dataclass(frozen=True)
+class BulkRestoreResult:
+    """What restoring several corrections at once did."""
+
+    restored: int
+    entity_ids: list[str]
+    # One explanation for each correction that was left alone.
+    skipped: list[str]
+
+
+@dataclass(frozen=True)
+class SensorTraits:
+    """What a sensor says it measures. The unit is that of its statistics."""
+
+    device_class: str | None
+    unit: str | None
+    # The sensor this one is calculated from, where Home Assistant records it.
+    source: str | None = None
 
 
 @dataclass(frozen=True)

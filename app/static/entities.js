@@ -19,13 +19,9 @@
   // corrections at all, presented first.
   const DEFAULT_SORT_DIR = { entity_id: 'asc', last_updated: 'desc', corrections: 'desc' };
 
-  // Restored from the URL on load, so following a link to an entity and then
-  // clicking "Back to entities" returns to the page and filter left behind,
-  // rather than always resetting to the first page. A bare "/" — the topbar
-  // nav link, which carries no query of its own — falls back to the last
-  // filter remembered in sessionStorage instead, so switching to Corrections
-  // and back via the nav bar (not an entity link) does not lose it either.
-  // An explicit URL always wins over the remembered one when both exist.
+  // Restored from the URL on load. A bare "/" (the topbar link) falls back to
+  // the filter remembered in sessionStorage, so coming back from a sensor or
+  // from Corrections returns to the page and filter left behind.
   let initialQuery = window.location.search.slice(1);
   if (!initialQuery) {
     try {
@@ -72,7 +68,8 @@
     const url = query ? `?${query}` : window.location.pathname;
     // replaceState, not pushState: paging and typing a search should not
     // each add a browser-history entry of their own.
-    window.history.replaceState(null, '', url);
+    // The address also says which sensor is open (inline.js).
+    window.history.replaceState(window.history.state, '', url + window.location.hash);
     try {
       sessionStorage.setItem('hr_entities_filters', query);
     } catch (err) {
@@ -91,12 +88,6 @@
       rows.innerHTML = '<tr><td colspan="5" class="muted">No entities match.</td></tr>';
       return;
     }
-    // Carried as an explicit URL parameter rather than left to the browser's
-    // referrer or history: Home Assistant's Ingress panel renders this add-on
-    // inside an iframe, which gets a "no-referrer" policy, so document.referrer
-    // is empty and history.back() has nothing reliable to go back to.
-    const query = currentQuery();
-    const fromParam = query ? `?from=${encodeURIComponent(query)}` : '';
     rows.innerHTML = entities.map((entity) => {
       const name = entity.friendly_name
         ? `${HC.escape(entity.friendly_name)}<div class="muted mono">${HC.escape(entity.entity_id)}</div>`
@@ -107,7 +98,7 @@
       const corrections = entity.correction_count
         ? `<span class="pill corrected">${entity.correction_count}</span>`
         : '<span class="muted">—</span>';
-      const href = HC.url(`entity/${encodeURIComponent(entity.entity_id)}`) + fromParam;
+      const href = HC.url(`entity/${encodeURIComponent(entity.entity_id)}`);
       // data-label feeds a CSS ::before on narrow screens (see app.css), where
       // the table stops looking like a table and each row stacks into a card
       // instead — the label is what tells you which value is which once the
@@ -133,6 +124,7 @@
       const data = await HC.get(`api/entities?${params}`);
       total = data.total;
       render(data.entities);
+      document.dispatchEvent(new Event('hr:entities-rendered'));
       countLabel.textContent = `${total} entit${total === 1 ? 'y' : 'ies'} with recorded history`;
       const shown = Math.min(offset + PAGE_SIZE, total);
       pageInfo.textContent = total ? `${offset + 1}–${shown} of ${total}` : '';
@@ -178,5 +170,6 @@
     load();
   });
 
+  document.addEventListener('hr:reload-entities', load);
   load();
 })();

@@ -11,12 +11,13 @@
        automatically requesting /favicon.ico and logging the resulting 404. -->
   <link rel="icon" href="data:,">
 </head>
-<body>
+<body class="{{ 'embed' if embed }}">
+  {% if not embed %}
   <header class="topbar">
-    <div class="brand">
+    <a class="brand" href="{{ url_for('index') }}">
       <span class="brand-mark"></span>
       <span>History Repair</span>
-    </div>
+    </a>
     {% if active != 'onboarding' %}
     <nav>
       <a href="{{ url_for('index') }}" class="{{ 'on' if active == 'entities' }}">Entities</a>
@@ -24,8 +25,9 @@
     </nav>
     {% endif %}
   </header>
+  {% endif %}
 
-  {% if active != 'onboarding' %}
+  {% if active != 'onboarding' and not embed %}
   <div class="banner">
     <span>Corrections rewrite your recorder database. Make sure you have a recent Home Assistant backup.</span>
   </div>
@@ -42,6 +44,7 @@
     // must be relative to the base Flask generated for this request.
     window.HR_BASE = {{ url_for('index')|tojson }};
     window.HR_TIME_FORMAT = {{ time_format|tojson }};
+    window.HR_EMBED = {{ (embed or false)|tojson }};
   </script>
   <script src="{{ url_for('static', filename='common.js') }}"></script>
   {% block scripts %}{% endblock %}
