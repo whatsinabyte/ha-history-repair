@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import logging
 import math
-import re
 
 from hr_db import DatabaseAdapter
 from hr_ha_api import HomeAssistantApiError, HomeAssistantClient
@@ -46,9 +45,15 @@ CORRECTABLE_SENSOR_TYPES = frozenset(
     {SensorType.MEASUREMENT, SensorType.COUNTER, SensorType.UNKNOWN}
 )
 
+
 # A number typed with a decimal comma, which is all some keypads offer. One comma
 # and no point, so "1,234.5" stays refused rather than guessed at.
-_DECIMAL_COMMA = re.compile(r"[+-]?\d*,\d+")
+def _is_decimal_comma(value: str) -> bool:
+    """True for an optional sign, optional digits, one comma, then digits."""
+    body = value[1:] if value[:1] in ("+", "-") else value
+    whole, comma, fraction = body.partition(",")
+    return bool(comma) and fraction.isdecimal() and (not whole or whole.isdecimal())
+
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -79,7 +84,7 @@ def validate_new_value(raw: object) -> str:
             f"The corrected value is longer than the {MAX_STATE_LENGTH} characters "
             "the states table can hold."
         )
-    if _DECIMAL_COMMA.fullmatch(value):
+    if _is_decimal_comma(value):
         value = value.replace(",", ".")
     try:
         number = float(value)
