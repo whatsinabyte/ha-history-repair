@@ -96,6 +96,10 @@ browser's light or dark setting.
 
 ## Installation
 
+[![Open your Home Assistant instance and show the add app repository dialog with this repository pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fwhatsinabyte%2Fha-history-repair)
+
+Press the button to add this repository to your Home Assistant, or do it by hand:
+
 1. In Home Assistant, go to **Settings → Apps → App Store**.
 2. From the ⋮ menu, choose **Repositories**, and add this repository's URL.
 3. Install **History Repair**, then open it.
