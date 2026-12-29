@@ -36,6 +36,22 @@ class TestVersionParity:
     def test_addon_version_matches_the_manifest(self, config: dict[str, Any]) -> None:
         assert config["version"] == history_repair.ADDON_VERSION
 
+    @pytest.mark.parametrize(
+        "line", ['version: "1.2.3"', "version: 1.2.3", "version: '1.2.3'  # note"]
+    )
+    def test_the_version_is_read_from_the_manifest_line(self, tmp_path: Any, line: str) -> None:
+        manifest = tmp_path / "config.yaml"
+        manifest.write_text(f"name: x\n{line}\nslug: y\n", encoding="utf-8")
+        assert history_repair.read_addon_version((str(manifest),)) == "1.2.3"
+
+    def test_an_indented_version_key_is_not_the_manifest_version(self, tmp_path: Any) -> None:
+        manifest = tmp_path / "config.yaml"
+        manifest.write_text("schema:\n  version: 9\nversion: 2.0.0\n", encoding="utf-8")
+        assert history_repair.read_addon_version((str(manifest),)) == "2.0.0"
+
+    def test_a_missing_manifest_gives_unknown_not_a_crash(self, tmp_path: Any) -> None:
+        assert history_repair.read_addon_version((str(tmp_path / "none.yaml"),)) == "unknown"
+
 
 class TestVendoredAssets:
     def test_no_vendored_script_references_a_sourcemap_that_is_not_shipped(self) -> None:

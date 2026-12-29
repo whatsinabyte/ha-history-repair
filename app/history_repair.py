@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import os
 import sys
 import threading
 from typing import Any
@@ -18,9 +19,31 @@ from hr_discovery import apply_discovered_mariadb, discover_mariadb, discover_mq
 from hr_mqtt import run_publisher_loop
 from hr_web import create_app
 
-# Matches the version: field in config.yaml. TestVersionParity asserts the two
-# cannot drift apart.
-ADDON_VERSION = "0.1.0"
+_MANIFEST_PATHS = (
+    "/config.yaml",  # where the Dockerfile puts it
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config.yaml"),
+)
+
+
+def read_addon_version(paths: tuple[str, ...] = _MANIFEST_PATHS) -> str:
+    """The version: field of config.yaml, the one place the version is kept.
+
+    Only that one line is read, so the app needs no YAML library. A manifest that
+    cannot be found or read gives "unknown" rather than stopping the app.
+    """
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                for line in handle:
+                    key, _, value = line.partition(":")
+                    if key.strip() == "version" and not line[:1].isspace():
+                        return value.split("#")[0].strip().strip("\"'") or "unknown"
+        except OSError:
+            continue
+    return "unknown"
+
+
+ADDON_VERSION = read_addon_version()
 
 _LOGGER = logging.getLogger(__name__)
 

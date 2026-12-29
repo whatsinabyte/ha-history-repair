@@ -6,32 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
 ### Added
 
 - Screenshots in the README and the user guide, in light and dark, on a desktop and
   a phone. They show demo data.
-
-### Changed
-
-- A sensor opens under its row in the overview (its name in the problem list
-  or in the table) instead of replacing the page. **Close** folds it and the list is where
-  it was. The address records the open sensor, so a reload or shared link opens it
-  again. The full page, with its sensor picker, is still at `/entity/<id>`.
-- The range is chosen with buttons (24 hours, 7 days, 30 days). **Back to the
-  listed hour** appears when you have moved away from the hour a problem named.
-  The sensitivity slider is now **Suspects shown**, with **More** and **Fewer** at
-  its ends, and says that it does not change the problem list.
-- Back closes a sensor opened in the overview, and Escape closes it. The bar above
-  it names the sensor.
-- Colours and sizes meet WCAG AA: the accent, green and orange tones and the muted
-  text are darker in the light theme, so text keeps at least 4.5:1 contrast.
-  Behind an open sensor the rest of the list is shaded rather than faded. Buttons are at
-  least 40px tall on a phone, and every control at least 24px.
-- Shorter texts: one notice instead of two on a sensor's page, and shorter
-  advice in the chain view.
-
-### Added
-
 - A sensor's page shows the chain a sensor is part of (integral, utility meter and
   derivative sensors and what they read), with what each did in that hour.
 - **Adjust this total**: change what one hour adds to a counter's running total,
@@ -53,6 +33,22 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- A sensor opens under its row in the overview (its name in the problem list
+  or in the table) instead of replacing the page. **Close** folds it and the list is where
+  it was. The address records the open sensor, so a reload or shared link opens it
+  again. The full page, with its sensor picker, is still at `/entity/<id>`.
+- The range is chosen with buttons (24 hours, 7 days, 30 days). **Back to the
+  listed hour** appears when you have moved away from the hour a problem named.
+  The sensitivity slider is now **Suspects shown**, with **More** and **Fewer** at
+  its ends, and says that it does not change the problem list.
+- Back closes a sensor opened in the overview, and Escape closes it. The bar above
+  it names the sensor.
+- Colours and sizes meet WCAG AA: the accent, green and orange tones and the muted
+  text are darker in the light theme, so text keeps at least 4.5:1 contrast.
+  Behind an open sensor the rest of the list is shaded rather than faded. Buttons are at
+  least 40px tall on a phone, and every control at least 24px.
+- Shorter texts: one notice instead of two on a sensor's page, and shorter
+  advice in the chain view.
 - Problems that cannot be true are listed; merely unusual ones wait behind a
   button. **Not a problem** takes a level as ordinary for that sensor, and can be
   reset.
@@ -96,6 +92,7 @@ All notable changes to this project are documented here. The format follows
 - One impossible value no longer flattens the graph: it is marked at the edge,
   with a switch to show the full scale.
 - Explanations on the entity page are collapsed to one line.
+- The app reads its version from `config.yaml`, so the version is kept in one place.
 
 ### Fixed
 
@@ -107,10 +104,11 @@ All notable changes to this project are documented here. The format follows
   the two units have no known conversion.
 - Correcting a counter after a gap in its statistics, or further back than the
   5-minute history, restarted the running total from zero.
-
 - Restoring a measurement correction now also puts back the following
   5-minute statistics bucket, and keeps other corrections made in the same hour.
 - Selecting a range now works by touch.
+- A rejected adjustment or undo no longer sends Home Assistant's own error text to the
+  browser: a fixed message is shown and the details go to the add-on log.
 
 ## [0.1.0] - 2026-08-30
 
