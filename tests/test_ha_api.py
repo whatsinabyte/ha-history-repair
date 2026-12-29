@@ -332,3 +332,51 @@ class TestClientFromEnv:
         monkeypatch.setenv("SUPERVISOR_TOKEN", "supervisor-token")
         client = client_from_env()
         assert isinstance(client, HomeAssistantClient)
+
+
+class TestAdjustSumStatistics:
+    """The command behind "Adjust this total": there is no SQL fallback for it."""
+
+    @staticmethod
+    def _adjust(client: HomeAssistantClient) -> None:
+        client.adjust_sum_statistics(
+            statistic_id="sensor.meter", start_ts=7200.0, adjustment=-1000.0, unit="Wh"
+        )
+
+    def test_sends_the_hour_the_amount_and_the_unit(self, monkeypatch: Any) -> None:
+        socket = FakeSocket([{"type": "auth_ok"}, {"id": 1, "type": "result", "success": True}])
+        self._adjust(_client(monkeypatch, socket))
+        [command] = [m for m in socket.sent if m.get("type") == "recorder/adjust_sum_statistics"]
+        assert command["statistic_id"] == "sensor.meter"
+        assert command["adjustment"] == -1000.0
+        assert command["adjustment_unit_of_measurement"] == "Wh"
+        assert command["start_time"].startswith("1970-01-01T02:00:00")
+        assert socket.closed
+
+    def test_an_event_before_the_reply_is_skipped(self, monkeypatch: Any) -> None:
+        socket = FakeSocket(
+            [
+                {"type": "auth_ok"},
+                {"id": 99, "type": "event", "event": {}},
+                {"id": 1, "type": "result", "success": True},
+            ]
+        )
+        self._adjust(_client(monkeypatch, socket))
+
+    def test_a_refusal_is_raised_with_its_code_and_nothing_is_assumed_done(
+        self, monkeypatch: Any
+    ) -> None:
+        socket = FakeSocket(
+            [
+                {"type": "auth_ok"},
+                {
+                    "id": 1,
+                    "type": "result",
+                    "success": False,
+                    "error": {"code": "invalid_format", "message": "no such statistic"},
+                },
+            ]
+        )
+        with pytest.raises(HomeAssistantApiError, match="refused the adjustment: invalid_format"):
+            self._adjust(_client(monkeypatch, socket))
+        assert socket.closed

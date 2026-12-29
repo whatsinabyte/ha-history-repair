@@ -1482,6 +1482,82 @@ class TestAdjustTotal:
         assert client.post(self.URL, json=self._body()).status_code == 503
         assert client.get("/api/adjustments").get_json()["adjustments"] == []
 
+    def test_home_assistants_own_error_text_is_not_sent_to_the_browser(
+        self, app: Any, adapter: FakeAdapter
+    ) -> None:
+        # ShiftingHomeAssistant raises HomeAssistantApiError("unreachable"); what the
+        # caller sees is a fixed sentence, and the details go to the log.
+        client, _ = self._client(app, adapter, fails=True)
+
+        response = client.post(self.URL, json=self._body())
+
+        assert response.status_code == 503
+        body = response.get_json()
+        assert body["kind"] == "home_assistant"
+        assert "unreachable" not in body["error"]
+        assert "add-on log" in body["error"]
+
+    def test_a_refused_undo_leaves_the_adjustment_active_to_try_again(
+        self, app: Any, adapter: FakeAdapter, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client, home_assistant = self._client(app, adapter)
+        assert client.post(self.URL, json=self._body()).status_code == 201
+        [entry] = client.get("/api/adjustments").get_json()["adjustments"]
+        undo = f"/api/adjustments/{entry['id']}/undo"
+
+        home_assistant.fails = True
+        refused = client.post(undo)
+
+        assert refused.status_code == 503
+        assert "unreachable" not in refused.get_json()["error"]
+        assert "unreachable" in caplog.text
+        assert self._sums(adapter) == [100.0, 130.0, 160.0]
+
+        home_assistant.fails = False
+        assert client.post(undo).status_code == 200
+        assert self._sums(adapter) == [100.0, 1130.0, 1160.0]
+
+    def test_undoing_an_adjustment_that_does_not_exist_is_a_404(
+        self, app: Any, adapter: FakeAdapter
+    ) -> None:
+        client, _ = self._client(app, adapter)
+        assert client.post("/api/adjustments/999/undo").status_code == 404
+
+    def test_without_a_home_assistant_connection_a_total_cannot_be_changed(
+        self, client: Any, adapter: FakeAdapter
+    ) -> None:
+        adapter.add_entity("sensor.meter", SensorType.COUNTER)
+        adapter.add_statistics_metadata("sensor.meter", has_sum=True)
+
+        response = client.post(self.URL, json=self._body())
+
+        assert response.status_code == 400
+        assert "Home Assistant's API" in response.get_json()["error"]
+
+    def test_a_sensor_without_a_running_total_cannot_be_adjusted(
+        self, app: Any, adapter: FakeAdapter
+    ) -> None:
+        client, home_assistant = self._client(app, adapter)
+        adapter.add_entity("sensor.plain", SensorType.MEASUREMENT)
+        adapter.add_statistics_metadata("sensor.plain", has_sum=False)
+
+        response = client.post("/api/entities/sensor.plain/adjust-total", json=self._body())
+
+        assert response.status_code == 400
+        assert "no running total" in response.get_json()["error"]
+        assert home_assistant.calls == []
+
+    @pytest.mark.parametrize("missing", ["ts", "expected_change"])
+    def test_a_request_missing_the_hour_or_the_expected_change_is_refused(
+        self, app: Any, adapter: FakeAdapter, missing: str
+    ) -> None:
+        client, home_assistant = self._client(app, adapter)
+        body = self._body()
+        del body[missing]
+
+        assert client.post(self.URL, json=body).status_code == 400
+        assert home_assistant.calls == []
+
 
 class TestChain:
     def _seed(self, adapter: FakeAdapter) -> None:
