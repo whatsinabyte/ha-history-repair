@@ -12,8 +12,8 @@ and keeps a full record of what changed — so a bad reading never costs you a
 graph again.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="screenshots/sensor-desktop-dark.png">
-  <img src="screenshots/sensor-desktop-light.png" alt="A sensor opened under its row: the graph with its suspect readings marked in red">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/whatsinabyte/ha-history-repair/main/screenshots/sensor-desktop-dark.png">
+  <img src="https://raw.githubusercontent.com/whatsinabyte/ha-history-repair/main/screenshots/sensor-desktop-light.png" alt="A sensor opened under its row: the graph with its suspect readings marked in red">
 </picture>
 
 ## Nothing happens without a trace
@@ -61,40 +61,44 @@ The first screen lists the likely problems, then every sensor with recorded
 history:
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="screenshots/overview-desktop-dark.png">
-  <img src="screenshots/overview-desktop-light.png" alt="The overview: possible problems above the list of sensors">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/whatsinabyte/ha-history-repair/main/screenshots/overview-desktop-dark.png">
+  <img src="https://raw.githubusercontent.com/whatsinabyte/ha-history-repair/main/screenshots/overview-desktop-light.png" alt="The overview: possible problems above the list of sensors">
 </picture>
 
 Click a bad point on the graph, enter the right value and save. The same page
 works on a phone:
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="screenshots/correct-desktop-dark.png">
-  <img src="screenshots/correct-desktop-light.png" alt="The correction panel for a reading of -2000 °C">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/whatsinabyte/ha-history-repair/main/screenshots/correct-desktop-dark.png">
+  <img src="https://raw.githubusercontent.com/whatsinabyte/ha-history-repair/main/screenshots/correct-desktop-light.png" alt="The correction panel for a reading of -2000 °C">
 </picture>
 
 <p>
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="screenshots/overview-phone-dark.png">
-  <img src="screenshots/overview-phone-light.png" alt="The overview on a phone" width="300">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/whatsinabyte/ha-history-repair/main/screenshots/overview-phone-dark.png">
+  <img src="https://raw.githubusercontent.com/whatsinabyte/ha-history-repair/main/screenshots/overview-phone-light.png" alt="The overview on a phone" width="300">
 </picture>
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="screenshots/correct-phone-dark.png">
-  <img src="screenshots/correct-phone-light.png" alt="The correction panel on a phone" width="300">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/whatsinabyte/ha-history-repair/main/screenshots/correct-phone-dark.png">
+  <img src="https://raw.githubusercontent.com/whatsinabyte/ha-history-repair/main/screenshots/correct-phone-light.png" alt="The correction panel on a phone" width="300">
 </picture>
 </p>
 
 Every correction lands in a list you can restore from:
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="screenshots/audit-desktop-dark.png">
-  <img src="screenshots/audit-desktop-light.png" alt="The Corrections page listing the original and corrected value">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/whatsinabyte/ha-history-repair/main/screenshots/audit-desktop-dark.png">
+  <img src="https://raw.githubusercontent.com/whatsinabyte/ha-history-repair/main/screenshots/audit-desktop-light.png" alt="The Corrections page listing the original and corrected value">
 </picture>
 
 The screenshots use demo data, not a real installation, and follow your
 browser's light or dark setting.
 
 ## Installation
+
+[![Open your Home Assistant instance and show the add app repository dialog with this repository pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fwhatsinabyte%2Fha-history-repair)
+
+Press the button to add this repository to your Home Assistant, or do it by hand:
 
 1. In Home Assistant, go to **Settings → Apps → App Store**.
 2. From the ⋮ menu, choose **Repositories**, and add this repository's URL.
