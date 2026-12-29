@@ -24,8 +24,8 @@ RUN pip3 install --no-cache-dir -r requirements.txt --break-system-packages
 # under static/ — nothing is fetched from a CDN at runtime).
 COPY app/ ./
 
-# ADDON_VERSION in history_corrections.py matches the version: field in
-# config.yaml so the two cannot drift apart without a test catching it.
+# The app reads its version from this file (ADDON_VERSION in history_repair.py),
+# so config.yaml is the only place the version is kept.
 COPY config.yaml /
 
 COPY run.sh /

@@ -62,7 +62,7 @@ All production code is flat modules in `app/`, imported by bare name
 
 | Module | Responsibility | Purity |
 |---|---|---|
-| `history_repair.py` | Entry point. Builds the app, logs the startup gates, starts the MQTT publisher, serves it under gunicorn in-process. Holds `ADDON_VERSION`. | I/O |
+| `history_repair.py` | Entry point. Builds the app, logs the startup gates, starts the MQTT publisher, serves it under gunicorn in-process. Reads `ADDON_VERSION` from the `version:` line of `config.yaml`, the one place the version is kept. | I/O |
 | `hr_config.py` | `AppConfig` / `DatabaseConfig` from the environment `run.sh` prepares. | Reads `os.environ` only |
 | `hr_models.py` | `Entity`, `StatePoint`, `HourlyExtreme`, `Correction`, `HealthReport`, `SensorType`, `Quality`. | **Pure** |
 | `hr_db.py` | The `DatabaseAdapter` interface and the error taxonomy every layer above catches. | **Pure** |
