@@ -55,6 +55,8 @@ from hr_statistics import HOURLY_SECONDS, Reading, backfill_from_statistics
 
 _LOGGER = logging.getLogger(__name__)
 
+_HA_REFUSED = "Home Assistant did not accept the change. The add-on log has the details."
+
 DEFAULT_RANGE_SECONDS = 24 * 3600
 MAX_PAGE_SIZE = 500
 DEFAULT_SCAN_DAYS = 30
@@ -667,7 +669,8 @@ def create_app(
                 # A lost reply does not mean nothing happened: look first.
                 if not shown(metadata.id, hour_ts, new_change):
                     adjustments.remove(entry.id)
-                    return jsonify(error=str(err), kind="home_assistant"), 503
+                    _LOGGER.warning("Home Assistant refused the adjustment: %s", err)
+                    return jsonify(error=_HA_REFUSED, kind="home_assistant"), 503
             applied = shown(metadata.id, hour_ts, new_change)
             scans.changed(entity_id)
         return jsonify(adjustment=serialise(entry), applied=applied), 201
@@ -693,7 +696,8 @@ def create_app(
                     unit=entry.unit,
                 )
             except HomeAssistantApiError as err:
-                return jsonify(error=str(err), kind="home_assistant"), 503
+                _LOGGER.warning("Home Assistant refused the undo: %s", err)
+                return jsonify(error=_HA_REFUSED, kind="home_assistant"), 503
             adjustments.mark_undone(entry.id, time.time())
             scans.changed(entry.entity_id)
         return jsonify(ok=True), 200

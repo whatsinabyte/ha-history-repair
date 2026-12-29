@@ -74,6 +74,11 @@ def validate_new_value(raw: object) -> str:
     value = str(raw).strip()
     if not value:
         raise ValidationError("A corrected value is required.")
+    if len(value) > MAX_STATE_LENGTH:
+        raise ValidationError(
+            f"The corrected value is longer than the {MAX_STATE_LENGTH} characters "
+            "the states table can hold."
+        )
     if _DECIMAL_COMMA.fullmatch(value):
         value = value.replace(",", ".")
     try:
@@ -84,11 +89,6 @@ def validate_new_value(raw: object) -> str:
         ) from None
     if math.isnan(number) or math.isinf(number):
         raise ValidationError("The corrected value must be a finite number.")
-    if len(value) > MAX_STATE_LENGTH:
-        raise ValidationError(
-            f"The corrected value is longer than the {MAX_STATE_LENGTH} characters "
-            "the states table can hold."
-        )
     return value
 
 
