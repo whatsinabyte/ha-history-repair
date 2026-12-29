@@ -411,7 +411,7 @@ class TestCascadeSums:
 class TestBackfillFromStatistics:
     """backfill_from_statistics: filling the gap before the earliest raw
     reading with hourly averages, for a range that reaches further back than
-    raw states survive — see long-term-statistics-graph-design.md."""
+    raw states survive — see docs/long-term-statistics-graph-design.md."""
 
     @staticmethod
     def _row(

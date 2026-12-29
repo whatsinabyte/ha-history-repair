@@ -56,3 +56,12 @@ updates:
       github-actions:
         patterns:
           - "*"
+
+  # .pre-commit-config.yaml — the pinned ruff hook, so it moves with requirements-dev.txt
+  - package-ecosystem: "pre-commit"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"

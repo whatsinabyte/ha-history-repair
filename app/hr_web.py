@@ -517,7 +517,7 @@ def create_app(
 
         # The requested range reaches further back than raw states survive
         # (the recorder purges them; long-term statistics never are — see
-        # long-term-statistics-graph-design.md). Backfilled points are never
+        # docs/long-term-statistics-graph-design.md). Backfilled points are never
         # candidates for outlier detection below: there is nothing to correct
         # on an hourly average whose source row is already gone, so flagging
         # one would invite a click that goes nowhere.

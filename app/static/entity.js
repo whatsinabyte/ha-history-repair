@@ -110,7 +110,7 @@
   const is12Hour = window.HR_TIME_FORMAT === '12';
 
   /* A point backfilled from Home Assistant's long-term statistics rather
-     than read from states directly — see long-term-statistics-graph-design.md
+     than read from states directly — see docs/long-term-statistics-graph-design.md
      and hr_statistics.backfill_from_statistics. Deliberately signalled two
      ways at once rather than one: the coarser, hourly-only spacing would
      likely give it away on its own, but a colour change (textDim, applied to

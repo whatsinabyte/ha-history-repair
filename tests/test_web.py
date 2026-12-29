@@ -228,7 +228,7 @@ class TestEntityApi:
 
 class TestStatesApiBackfill:
     """The graph reaching further back than raw states survive — see
-    long-term-statistics-graph-design.md. hr_statistics.py's
+    docs/long-term-statistics-graph-design.md. hr_statistics.py's
     TestBackfillFromStatistics already covers the merge logic itself in
     isolation; these confirm the web layer actually calls it, only when
     needed, and keeps backfilled points out of outlier detection."""
