@@ -14,10 +14,13 @@ from abc import ABC, abstractmethod
 from hr_models import (
     BulkCorrectionResult,
     BulkPreview,
+    BulkRestoreResult,
     Correction,
     Entity,
     HealthReport,
+    HourlyExtreme,
     Quality,
+    SensorTraits,
     SensorType,
     StateSeries,
     StatisticsMetadata,
@@ -136,7 +139,12 @@ class DatabaseAdapter(ABC):
 
     @abstractmethod
     def fetch_states(
-        self, entity_id: str, start_ts: float, end_ts: float, limit: int = 20000
+        self,
+        entity_id: str,
+        start_ts: float,
+        end_ts: float,
+        limit: int = 20000,
+        newest: bool = False,
     ) -> StateSeries:
         """Raw state rows in a time window, oldest first.
 
@@ -144,6 +152,9 @@ class DatabaseAdapter(ABC):
         correction's id and the original value. The result reports whether the
         window held more rows than the limit allowed, so callers can say so
         rather than presenting a partial graph as a complete one.
+
+        When the range holds more than `limit`, the oldest are returned, or
+        with `newest` the latest ones. Oldest first either way.
         """
 
     # -- statistics ---------------------------------------------------------
@@ -183,6 +194,25 @@ class DatabaseAdapter(ABC):
         `short_term` selects statistics_short_term (5-minute buckets) rather
         than statistics (hourly).
         """
+
+    @abstractmethod
+    def fetch_hourly_extremes(
+        self, since_ts: float, entity_id: str | None = None
+    ) -> list[HourlyExtreme]:
+        """Every recorder statistic's hourly rows from `since_ts`, grouped by
+        entity and oldest first within each.
+
+        Hours from before a sensor's own oldest surviving state are left out
+        whatever `since_ts` says: statistics are never purged, and a fault
+        found there could not be corrected.
+
+        `entity_id` limits the answer to that one entity.
+        """
+
+    @abstractmethod
+    def fetch_sensor_traits(self, entity_id: str | None = None) -> dict[str, SensorTraits]:
+        """Device class and unit of every sensor with recorder statistics,
+        keyed by entity. `entity_id` limits the answer to that one."""
 
     @abstractmethod
     def counter_cascade_scope(self, entity_id: str, state_ts: float) -> dict[str, int]:
@@ -238,6 +268,14 @@ class DatabaseAdapter(ABC):
     @abstractmethod
     def restore_correction(self, correction_id: int, restored_by: str) -> Correction:
         """Write the original value back and stamp restored_at, atomically."""
+
+    @abstractmethod
+    def restore_corrections(self, correction_ids: list[int], restored_by: str) -> BulkRestoreResult:
+        """Restore several corrections in one transaction.
+
+        One that cannot be restored is left as it is and reported, without
+        holding back the rest.
+        """
 
     # -- backup consistency --------------------------------------------------
     #

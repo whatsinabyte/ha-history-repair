@@ -68,6 +68,18 @@ class TestValidateNewValue:
             with pytest.raises(ValidationError):
                 validate_new_value(text)
 
+    @pytest.mark.parametrize(
+        ("typed", "saved"),
+        [("21,5", "21.5"), ("-0,25", "-0.25"), (",5", ".5"), (" 1,000 ", "1.000")],
+    )
+    def test_a_decimal_comma_is_saved_as_a_point(self, typed: str, saved: str) -> None:
+        assert validate_new_value(typed) == saved
+
+    @pytest.mark.parametrize("value", ["1,234.5", "1.234,5", "1,2,3", "21,", ","])
+    def test_an_ambiguous_comma_is_refused(self, value: str) -> None:
+        with pytest.raises(ValidationError):
+            validate_new_value(value)
+
     @pytest.mark.parametrize("value", ["", "   ", None])
     def test_rejects_empty(self, value: object) -> None:
         with pytest.raises(ValidationError, match="required") as excinfo:

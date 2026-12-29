@@ -11,6 +11,11 @@ values in your sensor history, lets you correct them with a couple of clicks,
 and keeps a full record of what changed — so a bad reading never costs you a
 graph again.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/sensor-desktop-dark.png">
+  <img src="screenshots/sensor-desktop-light.png" alt="A sensor opened under its row: the graph with its suspect readings marked in red">
+</picture>
+
 ## Nothing happens without a trace
 
 Every correction this app makes is logged first, in an audit table
@@ -27,9 +32,10 @@ if in doubt, undo.
 - **Shows you the data before touching anything.** Browse every sensor with
   recorded history, open one, and look at its graph. Nothing changes until
   you say so.
-- **Points out the likely culprits.** Readings that look wrong are flagged
-  automatically, with a sensitivity slider for how aggressively — a flag is
-  always a suggestion, never an automatic edit.
+- **Points out the likely culprits.** The first screen lists the sensors with
+  values far outside their usual range; each sensor's page ranks its suspect
+  readings, worst first, with a proposed replacement. Always a suggestion,
+  never an automatic edit.
 - **Fixes one reading, or a whole run of them.** Click a bad point and correct
   it, or drag across a stretch of an outage and fill it with a straight line
   between the good readings either side, or one replacement value.
@@ -48,6 +54,45 @@ if in doubt, undo.
 - **Works with whichever database Home Assistant gave you.** SQLite (the
   default), MariaDB, or PostgreSQL — all three recorder backends Home
   Assistant itself supports.
+
+## See it working
+
+The first screen lists the likely problems, then every sensor with recorded
+history:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/overview-desktop-dark.png">
+  <img src="screenshots/overview-desktop-light.png" alt="The overview: possible problems above the list of sensors">
+</picture>
+
+Click a bad point on the graph, enter the right value and save. The same page
+works on a phone:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/correct-desktop-dark.png">
+  <img src="screenshots/correct-desktop-light.png" alt="The correction panel for a reading of -2000 °C">
+</picture>
+
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/overview-phone-dark.png">
+  <img src="screenshots/overview-phone-light.png" alt="The overview on a phone" width="300">
+</picture>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/correct-phone-dark.png">
+  <img src="screenshots/correct-phone-light.png" alt="The correction panel on a phone" width="300">
+</picture>
+</p>
+
+Every correction lands in a list you can restore from:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/audit-desktop-dark.png">
+  <img src="screenshots/audit-desktop-light.png" alt="The Corrections page listing the original and corrected value">
+</picture>
+
+The screenshots use demo data, not a real installation, and follow your
+browser's light or dark setting.
 
 ## Installation
 

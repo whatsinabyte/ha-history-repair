@@ -7,20 +7,22 @@
   --surface-2: #fafafa;
   --border: #e0e0e0;
   --text: #212121;
-  --text-dim: #727272;
+  --text-dim: #5f5f5f;
   /* Darker than the original light-blue-500 (#03a9f4): that reads fine as a
      button fill under white text, but as text on white it measures 2.6:1 —
      found via a real link ("Export CSV") that fell back to it once the base
      `a` rule below started giving every bare link a colour instead of the
      browser's unstyled default. */
-  --accent: #0288d1;
+  /* 5.9:1 on white, so white text on it and it as text on a tint both pass
+     the 4.5:1 minimum. The earlier #0288d1 measured 3.9:1. */
+  --accent: #0269a4;
   --accent-text: #ffffff;
   --danger: #db4437;
   /* Darker than a plain amber (#ffa600): that reads fine as a background
      tint but is too light to use as text or a border on a near-white
      surface — exactly how the counter pill and warning notices use it. */
-  --warn: #e65100;
-  --ok: #43a047;
+  --warn: #bf360c;
+  --ok: #2e7d32;
   --radius: 10px;
   --shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
 }
@@ -82,7 +84,14 @@ body {
   border-bottom: 1px solid var(--border);
 }
 
-.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; }
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 600;
+  color: inherit;
+  text-decoration: none;
+}
 
 .brand-mark {
   width: 12px;
@@ -110,11 +119,11 @@ main { padding: 20px; max-width: 100%; margin: 0 auto; }
   align-items: center;
   gap: 12px;
   margin: 12px 20px 0;
-  padding: 10px 14px;
+  padding: 6px 14px;
   border-radius: var(--radius);
   background: color-mix(in srgb, var(--warn) 16%, var(--surface));
   border: 1px solid color-mix(in srgb, var(--warn) 40%, var(--border));
-  font-size: 14px;
+  font-size: 13px;
 }
 
 /* ── generic elements ───────────────────────────────────────────────── */
@@ -142,6 +151,9 @@ h2 { font-size: 17px; margin: 0 0 12px; }
    shape/weight inconsistency in an otherwise all-button interface. Sharing
    the selector, rather than duplicating the declarations, is what guarantees
    the two can never drift apart. */
+/* The native attribute loses to any author `display` rule, buttons included. */
+[hidden] { display: none !important; }
+
 button, .link-button {
   display: inline-block;
   font: inherit;
@@ -272,7 +284,7 @@ td a { color: var(--accent); text-decoration: none; font-weight: 500; }
    while a 6% column gave it only 67.8px, clipping roughly 15px of it against
    `.table-scroll`'s `overflow-x: hidden`. A fixed pixel width holds regardless
    of the table's own width, which a percentage of it structurally cannot. */
-.audit-table th:nth-child(7) { width: 100px; }
+.audit-table th:nth-child(7) { width: 130px; }
 
 th.sortable { cursor: pointer; user-select: none; }
 th.sortable:hover { color: var(--text); }
@@ -325,6 +337,8 @@ th.sortable.sort-desc::after { content: '▼'; font-size: 9px; }
   background: var(--surface-2);
 }
 
+details.notice summary { cursor: pointer; }
+
 .notice.warn { background: color-mix(in srgb, var(--warn) 14%, var(--surface)); }
 .notice.error { background: color-mix(in srgb, var(--danger) 14%, var(--surface)); }
 .notice.ok { background: color-mix(in srgb, var(--ok) 14%, var(--surface)); }
@@ -332,8 +346,27 @@ th.sortable.sort-desc::after { content: '▼'; font-size: 9px; }
 /* ── graph and correction panel ─────────────────────────────────────── */
 
 .chart-wrap { position: relative; height: 380px; }
+.totals-wrap { position: relative; height: 200px; }
+.from-list { margin-bottom: 10px; }
+#chain-list { list-style: none; padding: 0; }
+#chain-list li { padding: 4px 0; overflow-wrap: anywhere; }
+/* One finger still scrolls the page; two belong to the graph's zoom. */
+.chart-wrap canvas { touch-action: pan-y; }
 
-.chart-wrap.bulk-mode canvas { cursor: crosshair; }
+/* On iOS a drag or long press on the graph otherwise selects the page text
+   around it, and a range drag that strays off the graph does the same. The
+   correction form is left alone: Safari cannot type into an unselectable field. */
+.chart-wrap,
+body.range-selecting .topbar,
+body.range-selecting .banner,
+body.range-selecting .workspace-main {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* touch-action: none, or a horizontal drag scrolls the page instead. */
+.chart-wrap.bulk-mode canvas { cursor: crosshair; touch-action: none; }
 
 .selection-overlay {
   position: absolute;
@@ -346,6 +379,24 @@ th.sortable.sort-desc::after { content: '▼'; font-size: 9px; }
 }
 
 .selection-overlay[hidden] { display: none; }
+
+#suspects { margin-top: 18px; }
+#suspects h2 { font-size: 15px; margin: 0 0 6px; }
+#suspect-list, .action-list { list-style: none; margin: 0 0 10px; padding: 0; }
+#suspect-list li, .action-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.action-list li span span { display: block; }
+/* On a phone the name, the finding and the buttons each get a line. */
+@media (max-width: 640px) {
+  .action-list li { grid-template-columns: minmax(0, 1fr); gap: 4px; padding: 10px 0; }
+}
 
 /* Deliberately opaque enough to obscure the stale chart underneath, not just
    a small text label off to the side — a period change (prev/next, or the
@@ -375,6 +426,16 @@ th.sortable.sort-desc::after { content: '▼'; font-size: 9px; }
   animation: hc-spin 0.7s linear infinite;
 }
 
+.spinner.small {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-width: 2px;
+  border-color: color-mix(in srgb, currentColor 35%, transparent);
+  border-top-color: currentColor;
+  vertical-align: -1px;
+}
+
 @keyframes hc-spin {
   to { transform: rotate(360deg); }
 }
@@ -392,6 +453,20 @@ th.sortable.sort-desc::after { content: '▼'; font-size: 9px; }
 }
 
 .panel[hidden] { display: none; }
+
+/* A field scrolled to on focus must not end up under the pinned button. */
+.panel { scroll-padding-bottom: 140px; }
+
+/* Saving stays in reach however long the form is: on a phone the button was
+   below the edge of the sheet. */
+.panel-actions {
+  position: sticky;
+  bottom: -20px;
+  margin: 0 -20px -20px;
+  padding: 10px 20px 20px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
 
 .readout {
   display: flex;
@@ -545,4 +620,350 @@ pre.snippet {
      recorded times in context. Not removed from the DOM: still there for
      anyone who widens the browser or rotates to landscape. */
   .entity-table .col-updated { display: none; }
+}
+
+/* ── workspace ──────────────────────────────────────────────────────── */
+
+.workspace { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 16px; align-items: start; }
+.workspace > .card { margin: 0; min-width: 0; }
+.sidebar { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow-y: auto; }
+.sidebar h2 { font-size: 12px; text-transform: uppercase; color: var(--text-dim); margin: 14px 0 4px; }
+.sidebar ul { list-style: none; margin: 0; padding: 0; }
+.sidebar a {
+  display: block;
+  padding: 6px 8px;
+  border-radius: 6px;
+  color: var(--text);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.sidebar a:hover { background: var(--surface-2); }
+.sidebar a[aria-current="page"] { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+#picker-toggle { display: none; margin-bottom: 10px; }
+.sidebar #side-overview { display: block; margin-bottom: 8px; font-weight: 600; }
+
+@media (min-width: 901px) {
+  /* The correction form sits beside the graph rather than on top of it. */
+  body:has(.panel:not([hidden])) main { margin-right: 380px; }
+  .panel { width: 380px; }
+}
+
+@media (max-width: 900px) {
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+  #picker-toggle { display: inline-block; }
+  .sidebar { display: none; position: static; max-height: 60vh; }
+  .sidebar.open { display: block; }
+  /* A sheet from the bottom, leaving the graph in view above it. */
+  .panel {
+    top: auto;
+    left: 0;
+    width: auto;
+    max-height: 55vh;
+    border-left: none;
+    border-top: 1px solid var(--border);
+  }
+  body:has(.panel:not([hidden])) { padding-bottom: 55vh; }
+  .chart-wrap { height: 300px; }
+}
+
+/* ── range editor ───────────────────────────────────────────────────── */
+
+.edge { margin-bottom: 8px; }
+.edge-steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 4px; }
+.edge-steps button { min-height: 44px; font-size: 20px; line-height: 1; padding: 0; touch-action: manipulation; }
+.choice { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; border: 0; padding: 0; margin-inline: 0; }
+.choice legend { font-size: 13px; color: var(--text-dim); margin-bottom: 4px; padding: 0; }
+.choice label { margin: 0; position: relative; cursor: pointer; }
+.choice input { position: absolute; opacity: 0; }
+.choice span {
+  display: block;
+  text-align: center;
+  padding: 10px 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+}
+.choice input:checked + span { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.choice input:focus-visible + span { outline: 2px solid var(--accent); }
+details.more { margin-bottom: 14px; }
+details.more summary { cursor: pointer; color: var(--text-dim); margin-bottom: 8px; }
+#p-extend { margin-bottom: 14px; }
+#p-extend[hidden] { display: none; }
+.narrow { display: none; }
+
+/* ── restoring several corrections ──────────────────────────────────── */
+
+.tick { display: inline-flex; align-items: center; gap: 10px; min-height: 44px; margin: 0; cursor: pointer; color: var(--text); }
+.tick input { width: 28px; height: 28px; flex: none; }
+.restore-bar {
+  position: sticky;
+  bottom: 0;
+  order: 1;
+  z-index: 5;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 0;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+.restore-bar[hidden] { display: none; }
+.restore-bar button { min-height: 44px; }
+/* The bar follows the list, so that it can stay at the foot of the screen. */
+.audit-card { display: flex; flex-direction: column; }
+.group-line { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.group-line .tick { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.group-line button { flex: none; min-height: 44px; }
+.stack-table tr[hidden] { display: none; }
+.stack-table tr.group td { display: block; }
+
+.averages { margin-bottom: 8px; gap: 10px; }
+.averages[hidden] { display: none; }
+
+/* A phone gets the graph first; explanations and settings open on demand. */
+@media (max-width: 640px) {
+  .wide { display: none; }
+  .narrow { display: inline-block; }
+  #picker-toggle { margin-bottom: 8px; padding: 5px 10px; }
+  .workspace-main h1 { margin: 0; }
+  .workspace-main .sub { margin: 0 0 6px; }
+  .about { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+  .about .notice { margin: 0; padding: 4px 10px; font-size: 13px; }
+  .about .notice summary { list-style: none; }
+  .about .notice summary::-webkit-details-marker { display: none; }
+  .about .notice[open] { flex-basis: 100%; }
+  .toolbar { gap: 8px; margin-bottom: 8px !important; }
+  .toolbar:not(.open) .extra { display: none; }
+  #range-window { order: 1; }
+  #chart-hint { display: none; }
+  body.range-selecting #chart-hint { display: block; }
+  .panel { padding-top: 10px; padding-bottom: 0; }
+  .panel h2 { font-size: 15px; }
+  .panel .readout { padding: 4px 0; }
+  .panel .field { margin-bottom: 8px; }
+  .panel .notice { padding: 6px 10px; margin-bottom: 8px; font-size: 13px; }
+  .panel form { margin-top: 8px !important; }
+  .banner { font-size: 12px; padding-top: 5px; padding-bottom: 5px; }
+  .panel { padding-left: 14px; padding-right: 14px; }
+  .panel .spread button { padding: 3px 10px; }
+  #bulk-panel { max-height: 65vh; padding-top: 6px; }
+  body:has(#bulk-panel:not([hidden])) { padding-bottom: 65vh; }
+  .edge { margin-bottom: 6px; }
+  .edge .readout { border: 0; padding: 0; }
+  .edge-steps { margin-top: 2px; }
+  .edge-steps button { min-height: 36px; }
+  .choice { margin-bottom: 8px; }
+  .choice span { padding: 6px 4px; }
+  #bulk-value-field label { display: none; }
+  .panel details.more { margin-bottom: 4px; }
+  /* The pinned foot stays low, so the form above it keeps its room. */
+  .panel-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px;
+    bottom: 0; margin: 0 -14px; padding: 6px 14px 10px; }
+  .panel-actions .scope { flex-basis: 100%; margin: 0; padding: 4px 8px; font-size: 12px; }
+  .panel-actions .row { flex-basis: 100%; margin: 0; gap: 8px; font-size: 12px; }
+  .panel-actions .muted { margin: 0; flex: 1; font-size: 12px; }
+  .panel-actions .row[hidden], .panel-actions .muted[hidden], .panel-actions .scope[hidden] { display: none; }
+}
+
+
+/* ── sensor opened inside the overview ──────────────────────────────── */
+
+.action-list li.detail,
+.entity-table tr.detail td {
+  display: block;
+  grid-column: 1 / -1;
+  padding: 0;
+  border-bottom: 0;
+}
+.entity-table tr.detail { display: table-row; }
+.entity-table tr.detail td { display: table-cell; }
+.detail iframe { display: block; width: 100%; min-height: 320px; border: 0; }
+.detail-bar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  padding: 6px 0;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+.is-open { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+
+/* The open sensor is the place to work: the row and the sensor under it form
+   one frame in the accent colour, tinted, with the rest of the list stepped
+   back. The row has no line at its foot and the sensor none at its top, so
+   the two join. */
+.action-list li.is-open {
+  box-shadow: inset 2px 0 0 var(--accent), inset -2px 0 0 var(--accent),
+    inset 0 2px 0 var(--accent);
+}
+.action-list li.detail,
+.entity-table tr.detail td {
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+  box-shadow: inset 2px 0 0 var(--accent), inset -2px 0 0 var(--accent),
+    inset 0 -2px 0 var(--accent);
+  border-radius: 0 0 8px 8px;
+}
+.has-detail .action-list li:not(.detail):not(.is-open),
+.has-detail #entity-rows tr:not(.detail):not(.is-open) { background: var(--bg); }
+.detail iframe { padding: 0 2px; box-sizing: border-box; }
+.detail-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: transparent;
+  border-bottom-color: var(--border);
+  padding-left: 18px;
+  padding-right: 18px;
+}
+.detail-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+/* The sensor page as the overview shows it: no chrome, no sidebar, and the
+   correction forms in the flow below the graph rather than as a drawer. */
+body.embed { padding-bottom: 0 !important; background: transparent; }
+body.embed .topbar, body.embed .banner, body.embed .sidebar,
+body.embed #picker-toggle, body.embed #close-entity { display: none; }
+body.embed main { padding: 0 18px 8px; margin: 0 !important; }
+body.embed .workspace { display: block; }
+body.embed .workspace-main { border: 0; box-shadow: none; padding: 10px 0; }
+body.embed .toast { display: none; }
+body.embed #not-a-problem { display: none !important; }
+body.embed .panel {
+  position: static;
+  width: auto;
+  max-height: none;
+  margin: 12px 0;
+  overflow: visible;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: none;
+}
+body.embed .panel-actions { position: static; margin: 0; padding: 10px 0 0; }
+
+/* A phone shows each table row as a card, so the open sensor is a plain block
+   as wide as the list, not a table row that shrinks to its content. */
+@media (max-width: 640px) {
+  .stack-table tr.is-open { margin-bottom: 0; border-bottom-color: transparent; border-radius: 8px 8px 0 0; }
+  .stack-table tr.detail { display: block; margin: 0 12px 8px; padding: 0; border: 0; }
+  .stack-table tr.detail td { display: block; width: auto; padding: 0; border: 0; }
+}
+
+/* The same, reaching the screen edge from inside the problem list's card. */
+@media (max-width: 640px) {
+  .action-list li.detail { margin: 0 0 6px; width: auto; }
+}
+
+@media (max-width: 640px) {
+  body.embed main { padding: 0 16px 8px; }
+
+}
+
+/* A table row cannot carry a frame itself, so its cells do, and a phone, where
+   the row is a card, frames the card. */
+@media (min-width: 641px) {
+  .entity-table tr.is-open td { box-shadow: inset 0 2px 0 var(--accent); }
+  .entity-table tr.is-open td:first-child {
+    box-shadow: inset 0 2px 0 var(--accent), inset 2px 0 0 var(--accent);
+  }
+  .entity-table tr.is-open td:last-child {
+    box-shadow: inset 0 2px 0 var(--accent), inset -2px 0 0 var(--accent);
+  }
+  .entity-table tr.is-open td:first-child { border-top-left-radius: 8px; }
+  .entity-table tr.is-open td:last-child { border-top-right-radius: 8px; }
+}
+@media (max-width: 640px) {
+  .entity-table tr.is-open {
+    box-shadow: inset 2px 0 0 var(--accent), inset -2px 0 0 var(--accent),
+      inset 0 2px 0 var(--accent);
+  }
+}
+
+@media (max-width: 640px) {
+  .detail-bar { padding-left: 16px; padding-right: 16px; }
+  .detail-bar button { min-height: 44px; min-width: 44px; padding: 0 16px; }
+}
+
+/* In the problem list the sensor's name opens it, as in the entity table. */
+.action-list a.entity-link { font-weight: 500; text-decoration: none; }
+.action-list a.entity-link:hover { text-decoration: underline; }
+.detail-loading { margin: 0; padding: 12px 18px; }
+@media (max-width: 640px) {
+  .action-list a.entity-link { display: block; padding: 8px 0; min-height: 28px; }
+}
+
+.action-list li.is-open { padding-left: 16px; padding-right: 16px; border-radius: 8px 8px 0 0; }
+
+/* Held for the state and for keyboards that never see it: the buttons show it. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.suspect-control { gap: 8px; }
+.segmented { display: inline-flex; }
+.segmented button { border-radius: 0; margin-left: -1px; }
+.segmented button:first-child { border-radius: 8px 0 0 8px; margin-left: 0; }
+.segmented button:last-child { border-radius: 0 8px 8px 0; }
+.segmented button[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+  position: relative;
+}
+@media (max-width: 640px) {
+  .segmented button { min-height: 40px; padding: 0 12px; }
+}
+
+@media (max-width: 640px) {
+  .suspect-control { flex-basis: 100%; flex-wrap: nowrap; gap: 6px; min-width: 0; }
+  .suspect-control label { white-space: nowrap; }
+  .suspect-control input[type="range"] { flex: 1; width: auto !important; min-width: 40px; }
+}
+
+/* The overview owns the scrolling. A framed sensor that scrolled on its own
+   while it was briefly taller than its frame would snap back to its top when
+   the frame caught up. */
+html:has(body.embed) { overflow: hidden; }
+
+/* A phone's table card has a border of its own, so its frame is drawn with a
+   border too, the same width as the sensor under it. Otherwise the line shifts
+   by a pixel where the two meet. */
+@media (max-width: 640px) {
+  .stack-table tr.is-open {
+    box-shadow: none;
+    border: 2px solid var(--accent);
+    border-bottom: 0;
+  }
+  .stack-table tr.detail td {
+    box-shadow: none;
+    border: 2px solid var(--accent);
+    border-top: 0;
+    border-radius: 0 0 8px 8px;
+  }
+}
+
+/* Targets: at least 24px everywhere (WCAG 2.2) and 40px on a phone. */
+.brand { min-height: 24px; }
+details summary { min-height: 24px; line-height: 24px; }
+input[type="checkbox"], input[type="radio"] { width: 24px; height: 24px; }
+input[type="range"] { height: 24px; }
+@media (max-width: 640px) {
+  button, .link-button { min-height: 40px; }
+  #picker-toggle { min-height: 40px; }
+  .brand { min-height: 32px; }
+  details summary { min-height: 36px; line-height: 36px; }
 }

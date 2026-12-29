@@ -2,6 +2,26 @@
 {% block title %}Entities · History Repair{% endblock %}
 
 {% block content %}
+<div class="card" id="problems-card">
+  <div class="spread">
+    <div>
+      <h2>Possible problems</h2>
+      <p class="sub" id="problems-summary">Scanning…</p>
+    </div>
+    <select id="problem-days" style="width: auto;">
+      <option value="7">Last 7 days</option>
+      <option value="30" selected>Last 30 days</option>
+      <option value="90">Last 90 days</option>
+    </select>
+  </div>
+  <ol id="problem-list" class="action-list"></ol>
+  <button type="button" id="unusual-toggle" hidden></button>
+  <details id="accepted" hidden>
+    <summary>Accepted levels</summary>
+    <ul id="accepted-list"></ul>
+  </details>
+</div>
+
 <div class="card">
   <div class="spread">
     <div>
@@ -47,5 +67,7 @@
 {% endblock %}
 
 {% block scripts %}
+<script src="{{ url_for('static', filename='problems.js') }}"></script>
 <script src="{{ url_for('static', filename='entities.js') }}"></script>
+<script src="{{ url_for('static', filename='inline.js') }}"></script>
 {% endblock %}

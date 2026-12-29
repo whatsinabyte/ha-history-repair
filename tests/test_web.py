@@ -9,13 +9,18 @@ for each.
 
 from __future__ import annotations
 
+import threading
+import time
+from dataclasses import replace
 from typing import Any
 
 import pytest
 
 from hr_fakes import SEED_WINDOW, FakeAdapter
-from hr_models import HealthReport, SensorType
-from hr_web import IngressMiddleware, current_user, serialise
+from hr_ha_api import HomeAssistantApiError
+from hr_models import HealthReport, Quality, SensorTraits, SensorType
+from hr_outliers import Problem, rank_problems
+from hr_web import IngressMiddleware, ScanCache, create_app, current_user, serialise
 
 
 class TestOnboardingGate:
@@ -1071,7 +1076,7 @@ class TestPages:
         response = client.get("/entity/sensor.living_room_temperature")
         assert response.status_code == 200
         assert b"Statistics are corrected too" in response.data
-        assert b"restart Home Assistant" in response.data
+        assert b"Restart Home Assistant" in b" ".join(response.data.split())
 
     def test_a_counter_entity_page_warns_about_the_cascade(
         self, client: Any, adapter: FakeAdapter
@@ -1080,8 +1085,8 @@ class TestPages:
         # later running total before they make one.
         adapter.add_entity("sensor.energy_total", SensorType.COUNTER)
         response = client.get("/entity/sensor.energy_total")
-        assert b"This is a counter" in response.data
-        assert b"every total that follows it" in response.data
+        assert b"Counter." in response.data
+        assert b"moves every later total" in b" ".join(response.data.split())
 
     def test_the_health_endpoint_reports_readiness(self, client: Any) -> None:
         body = client.get("/api/health").get_json()
@@ -1125,7 +1130,9 @@ class TestTruncationIsSurfaced:
 
         real = adapter.fetch_states
 
-        def _small(entity_id: str, start: float, end: float, limit: int = 20000) -> StateSeries:
+        def _small(
+            entity_id: str, start: float, end: float, limit: int = 20000, **_: Any
+        ) -> StateSeries:
             return real(entity_id, start, end, limit=2)
 
         monkeypatch.setattr(adapter, "fetch_states", _small)
@@ -1218,3 +1225,339 @@ class TestBuildAdapter:
             ),
         )
         assert isinstance(build_adapter(config), MariaDBAdapter)
+
+
+class TestScanCache:
+    """The problem list is cached, and only what a correction touched is rescanned."""
+
+    def _cache(self, found: dict[str, float]) -> tuple[ScanCache, list[str | None]]:
+        calls: list[str | None] = []
+
+        def scan(days: int, entity_id: str | None) -> list[Problem]:
+            calls.append(entity_id)
+            return rank_problems(
+                [
+                    Problem(entity_id=name, ts=0.0, value=1.0, score=score)
+                    for name, score in found.items()
+                    if entity_id in (None, name)
+                ]
+            )
+
+        return ScanCache(scan, 600), calls
+
+    def test_a_second_request_does_not_scan_again(self) -> None:
+        cache, calls = self._cache({"sensor.a": 5.0})
+        assert cache.get(30) == cache.get(30)
+        assert calls == [None]
+
+    def test_a_correction_rescans_only_that_entity(self) -> None:
+        found = {"sensor.a": 5.0, "sensor.b": 3.0}
+        cache, calls = self._cache(found)
+        cache.get(30)
+
+        del found["sensor.a"]
+        cache.changed("sensor.a")
+
+        assert [p.entity_id for p in cache.get(30)] == ["sensor.b"]
+        assert calls == [None, "sensor.a"]
+
+    def test_a_rescanned_entity_takes_its_new_place(self) -> None:
+        found = {"sensor.a": 5.0, "sensor.b": 3.0}
+        cache, _ = self._cache(found)
+        cache.get(30)
+
+        found["sensor.c"] = 4.0
+        cache.changed("sensor.c")
+
+        assert [p.entity_id for p in cache.get(30)] == ["sensor.a", "sensor.c", "sensor.b"]
+
+    def test_a_cached_list_does_not_look_the_entities_up_again(
+        self, client: Any, adapter: FakeAdapter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter.add_entity("sensor.listed")
+        found = [Problem(entity_id="sensor.listed", ts=0.0, value=1.0, score=5.0)]
+        monkeypatch.setattr("hr_web.scan_hourly", lambda *_: found)
+        looked_up: list[str] = []
+        real = adapter.get_entity
+
+        def counting(entity_id: str) -> Any:
+            looked_up.append(entity_id)
+            return real(entity_id)
+
+        monkeypatch.setattr(adapter, "get_entity", counting)
+
+        first = client.get("/api/problems").get_json()
+        second = client.get("/api/problems").get_json()
+
+        assert first == second
+        assert [p["entity_id"] for p in first["problems"]] == ["sensor.listed"]
+        assert looked_up == ["sensor.listed"]
+
+
+class TestScanRefresh:
+    def test_an_old_result_is_served_while_a_new_one_is_made(self) -> None:
+        release = threading.Event()
+        calls: list[str | None] = []
+
+        def scan(days: int, entity_id: str | None) -> list[Problem]:
+            calls.append(entity_id)
+            if len(calls) > 1 and entity_id is None:
+                assert release.wait(5)
+            return [Problem("sensor.a", 0.0, float(len(calls)), 1.0)]
+
+        cache = ScanCache(scan, 0)
+        first = cache.get(30)
+        assert cache.get(30) == first  # does not wait for the second scan
+        cache.changed("sensor.a")  # corrected while it runs
+        release.set()
+        for _ in range(500):
+            if not cache._refreshing:
+                break
+            time.sleep(0.01)
+        cache.get(30)
+        assert "sensor.a" in calls
+
+
+class TestRestoreSelection:
+    @pytest.mark.parametrize("ids", [None, [], "1", [1.5], [True], list(range(501))])
+    def test_a_bad_selection_is_refused(self, client: Any, ids: Any) -> None:
+        assert client.post("/api/corrections/restore", json={"ids": ids}).status_code == 400
+
+    def test_one_that_cannot_be_restored_does_not_hold_back_the_rest(
+        self, client: Any, adapter: Any
+    ) -> None:
+        for state_id in (980, 981):
+            adapter.add_state("sensor.living_room_temperature", state_id, 1.0 + state_id, "9.0")
+        made = [
+            adapter.apply_correction(
+                entity_id="sensor.living_room_temperature",
+                state_id=state_id,
+                expected_original="9.0",
+                new_value="1.0",
+                quality=Quality.SPIKE,
+                note=None,
+                created_by="pytest",
+            )
+            for state_id in (980, 981)
+        ]
+        owner, ts, _ = adapter.states[980]
+        adapter.states[980] = (owner, ts, "55.0")
+
+        response = client.post("/api/corrections/restore", json={"ids": [c.id for c in made]})
+
+        result = response.get_json()["result"]
+        assert result["restored"] == 1
+        assert len(result["skipped"]) == 1
+        assert adapter.states[980][2] == "55.0"
+        assert adapter.states[981][2] == "9.0"
+
+
+class TestProblemScanCutOff:
+    def test_a_fault_from_before_the_sensors_own_readings_is_not_listed(
+        self, client: Any, adapter: Any
+    ) -> None:
+        entity_id = "sensor.started_late"
+        adapter.add_entity(entity_id, SensorType.MEASUREMENT)
+        adapter.add_statistics_metadata(entity_id, mean_type=1, has_sum=False)
+        now = (time.time() // 3600) * 3600
+        # Other sensors in the fixture reach much further back than this one.
+        adapter.add_state(entity_id, 990, now - 3600, "20.0")
+        for back in range(2, 60):
+            high = 900.0 if back == 30 else 21.0 + back % 4
+            adapter.add_hourly_statistics(
+                entity_id, now - back * 3600, mean=20.0, min=19.0, max=high
+            )
+
+        listed = [p["entity_id"] for p in client.get("/api/problems").get_json()["problems"]]
+
+        assert entity_id not in listed
+
+
+class TestCounterTotals:
+    def test_the_change_per_hour_includes_the_first_hour_shown(
+        self, client: Any, adapter: FakeAdapter
+    ) -> None:
+        adapter.add_entity("sensor.meter", SensorType.COUNTER)
+        adapter.add_statistics_metadata("sensor.meter", has_sum=True)
+        for hour, total in enumerate((100.0, 130.0, 1130.0)):
+            adapter.add_hourly_statistics("sensor.meter", 3600.0 * (hour + 1), sum=total)
+
+        body = client.get("/api/entities/sensor.meter/totals?start=7200&end=14400").get_json()
+
+        assert body["changes"] == [
+            {"ts": 7200.0, "change": 30.0},
+            {"ts": 10800.0, "change": 1000.0},
+        ]
+
+    def test_a_sensor_without_totals_has_no_changes(self, client: Any) -> None:
+        url = "/api/entities/sensor.living_room_temperature/totals"
+        assert client.get(url).get_json()["changes"] == []
+
+
+class ShiftingHomeAssistant:
+    """Shifts the fake recorder's totals as Home Assistant's own command does."""
+
+    def __init__(self, adapter: FakeAdapter, fails: bool = False) -> None:
+        self.adapter = adapter
+        self.fails = fails
+        self.calls: list[tuple[str, float, float]] = []
+
+    def adjust_sum_statistics(
+        self, *, statistic_id: str, start_ts: float, adjustment: float, unit: str | None
+    ) -> None:
+        if self.fails:
+            raise HomeAssistantApiError("unreachable")
+        self.calls.append((statistic_id, start_ts, adjustment))
+        meta = self.adapter.statistics_metadata[statistic_id]
+        for rows, start in (
+            (self.adapter.short_term_rows, start_ts),
+            (self.adapter.hourly_rows, start_ts // 3600 * 3600),
+        ):
+            rows[:] = [
+                replace(r, sum=r.sum + adjustment)
+                if r.metadata_id == meta.id and r.start_ts >= start and r.sum is not None
+                else r
+                for r in rows
+            ]
+
+
+class TestAdjustTotal:
+    URL = "/api/entities/sensor.meter/adjust-total"
+
+    def _client(self, app: Any, adapter: FakeAdapter, fails: bool = False) -> Any:
+        adapter.add_entity("sensor.meter", SensorType.COUNTER)
+        adapter.add_statistics_metadata("sensor.meter", has_sum=True)
+        for hour, total in enumerate((100.0, 1130.0, 1160.0)):
+            adapter.add_hourly_statistics("sensor.meter", 3600.0 * (hour + 1), sum=total)
+        config = app.config["HR_CONFIG"]
+        home_assistant = ShiftingHomeAssistant(adapter, fails)
+        made = create_app(config, adapter=adapter, ha_client=home_assistant)
+        return made.test_client(), home_assistant
+
+    def _body(self, **changed: Any) -> dict[str, Any]:
+        body = {"ts": 7200, "expected_change": 1030, "new_change": "30", "acknowledged": True}
+        return {**body, **changed}
+
+    def _sums(self, adapter: FakeAdapter) -> list[float]:
+        return [r.sum for r in adapter.hourly_rows]  # type: ignore[misc]
+
+    def test_the_hour_and_every_later_total_move_and_undo_puts_them_back(
+        self, app: Any, adapter: FakeAdapter
+    ) -> None:
+        client, _ = self._client(app, adapter)
+
+        response = client.post(self.URL, json=self._body())
+
+        assert response.status_code == 201
+        assert response.get_json()["applied"] is True
+        assert self._sums(adapter) == [100.0, 130.0, 160.0]
+
+        [entry] = client.get("/api/adjustments").get_json()["adjustments"]
+        undo = f"/api/adjustments/{entry['id']}/undo"
+        assert client.post(undo).status_code == 200
+        assert self._sums(adapter) == [100.0, 1130.0, 1160.0]
+        assert client.post(undo).status_code == 409
+
+    @pytest.mark.parametrize(
+        ("changed", "status"),
+        [
+            ({"expected_change": 5}, 409),
+            ({"acknowledged": False}, 400),
+            ({"new_change": "nan"}, 400),
+            ({"new_change": "1030"}, 400),
+            ({"ts": 999999}, 404),
+        ],
+    )
+    def test_a_doubtful_request_changes_nothing(
+        self, app: Any, adapter: FakeAdapter, changed: dict[str, Any], status: int
+    ) -> None:
+        client, home_assistant = self._client(app, adapter)
+
+        assert client.post(self.URL, json=self._body(**changed)).status_code == status
+        assert home_assistant.calls == []
+
+    def test_a_failed_request_is_not_logged(self, app: Any, adapter: FakeAdapter) -> None:
+        client, _ = self._client(app, adapter, fails=True)
+
+        assert client.post(self.URL, json=self._body()).status_code == 503
+        assert client.get("/api/adjustments").get_json()["adjustments"] == []
+
+
+class TestChain:
+    def _seed(self, adapter: FakeAdapter) -> None:
+        for sensor, source in (
+            ("sensor.power", None),
+            ("sensor.integral", "sensor.power"),
+            ("sensor.daily", "sensor.integral"),
+        ):
+            counter = source is not None
+            kind = SensorType.COUNTER if counter else SensorType.MEASUREMENT
+            adapter.add_entity(sensor, kind)
+            adapter.add_statistics_metadata(sensor, has_sum=counter)
+            adapter.traits[sensor] = SensorTraits(None, None, source)
+            adapter.statistics_metadata[sensor] = replace(
+                adapter.statistics_metadata[sensor], unit_of_measurement="Wh" if counter else "W"
+            )
+        adapter.add_hourly_statistics("sensor.power", 7200.0, min=0.0, max=900.0)
+        for sensor in ("sensor.integral", "sensor.daily"):
+            adapter.add_hourly_statistics(sensor, 3600.0, sum=10.0)
+            adapter.add_hourly_statistics(sensor, 7200.0, sum=510.0)
+
+    def test_the_whole_chain_is_listed_from_the_middle(
+        self, client: Any, adapter: FakeAdapter
+    ) -> None:
+        self._seed(adapter)
+
+        chain = client.get("/api/entities/sensor.integral/chain?ts=7200").get_json()["chain"]
+
+        advice = client.get("/api/entities/sensor.daily/chain?ts=7200").get_json()["advice"]
+        assert advice == {"entity_id": "sensor.power", "reason": "check_readings"}
+        assert [(c["entity_id"], c["depth"], c["change"], c["max"]) for c in chain] == [
+            ("sensor.power", 0, None, 900.0),
+            ("sensor.integral", 1, 500.0, None),
+            ("sensor.daily", 2, 500.0, None),
+        ]
+
+    def test_a_sensor_on_its_own_has_no_chain(self, client: Any) -> None:
+        url = "/api/entities/sensor.living_room_temperature/chain?ts=7200"
+        assert client.get(url).get_json()["chain"] == []
+
+
+class TestAcceptedLevels:
+    def _problems(self, client: Any) -> list[dict[str, Any]]:
+        return client.get("/api/problems").get_json()["problems"]
+
+    def _seed(self, adapter: FakeAdapter) -> float:
+        now = time.time() // 3600 * 3600
+        adapter.add_entity("sensor.charger", SensorType.MEASUREMENT)
+        adapter.add_statistics_metadata("sensor.charger")
+        adapter.add_state("sensor.charger", 700, now - 30 * 3600, "0.0")
+        for back in range(30, 0, -1):
+            adapter.add_hourly_statistics(
+                "sensor.charger",
+                now - back * 3600,
+                mean=0.0,
+                min=0.0,
+                max=7.2 if back == 5 else 0.0,
+            )
+        return now - 5 * 3600
+
+    def test_an_accepted_level_hides_what_is_within_it_and_can_be_reset(
+        self, client: Any, adapter: FakeAdapter
+    ) -> None:
+        ts = self._seed(adapter)
+        [listed] = [p for p in self._problems(client) if p["entity_id"] == "sensor.charger"]
+        assert listed["ts"] == ts
+
+        accepted = client.post(
+            "/api/accepted-levels", json={"entity_id": "sensor.charger", "ts": ts}
+        )
+
+        assert accepted.status_code == 201
+        assert [p for p in self._problems(client) if p["entity_id"] == "sensor.charger"] == []
+        assert client.delete("/api/accepted-levels/sensor.charger").status_code == 200
+        assert [p for p in self._problems(client) if p["entity_id"] == "sensor.charger"]
+
+    def test_a_problem_that_is_not_listed_cannot_be_accepted(self, client: Any) -> None:
+        response = client.post("/api/accepted-levels", json={"entity_id": "sensor.x", "ts": 1})
+        assert response.status_code == 404

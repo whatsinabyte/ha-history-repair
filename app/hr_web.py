@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import io
+import itertools
 import logging
+import math
+import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, is_dataclass
@@ -16,6 +20,8 @@ from flask import Flask, jsonify, redirect, render_template, request, url_for
 from werkzeug.wrappers import Response
 
 import hr_corrections
+from hr_adjustments import Adjustment, AdjustmentLog, start_of_jump
+from hr_chain import Hour, advise, chain_of
 from hr_config import AppConfig
 from hr_corrections import CORRECTABLE_SENSOR_TYPES, ValidationError
 from hr_db import (
@@ -29,19 +35,34 @@ from hr_db import (
     LockTimeout,
     NotFound,
 )
-from hr_ha_api import HomeAssistantClient, client_from_env
+from hr_dismissals import AcceptedLevels
+from hr_ha_api import HomeAssistantApiError, HomeAssistantClient, client_from_env
 from hr_mariadb import MariaDBAdapter
-from hr_models import SensorType
-from hr_outliers import DEFAULT_THRESHOLD, detect_counter_outliers, detect_measurement_outliers
+from hr_models import Entity, SensorType
+from hr_outliers import (
+    DEFAULT_THRESHOLD,
+    Problem,
+    detect_counter_outliers,
+    detect_measurement_outliers,
+    rank_problems,
+    rank_suspects,
+    scan_hourly,
+)
 from hr_postgres import PostgresAdapter
 from hr_sqlite import SQLiteAdapter
 from hr_state import AddonState
-from hr_statistics import Reading, backfill_from_statistics
+from hr_statistics import HOURLY_SECONDS, Reading, backfill_from_statistics
 
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_RANGE_SECONDS = 24 * 3600
 MAX_PAGE_SIZE = 500
+DEFAULT_SCAN_DAYS = 30
+MAX_SCAN_DAYS = 365
+MAX_PROBLEMS = 20
+SCAN_CACHE_SECONDS = 600
+# Enough to work through; beyond this the list stops being a shortlist.
+MAX_SUSPECTS = 50
 
 
 class IngressMiddleware:
@@ -102,6 +123,73 @@ def _csv_timestamp(value: str | float | None) -> str:
     return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
+# Enough for a month of a sensor reporting every half minute.
+MAX_GRAPH_READINGS = 100_000
+# How far before the graph to look for the total the first hour follows.
+TOTALS_LOOKBACK_SECONDS = 30 * 86400
+# How long to wait for Home Assistant's queued change to a total to appear.
+ADJUST_WAIT_ATTEMPTS = 20
+ADJUST_WAIT_SECONDS = 0.25
+# As many as the corrections page lists.
+MAX_RESTORE = 500
+
+
+class ScanCache:
+    """Remembers the problem scan, which reads every sensor's statistics.
+
+    Every page shows its result, so without this each step between screens
+    waited for the scan again. A correction changes one sensor, so only that
+    one is looked at again, on the next request for the list. A result that has
+    grown old is still handed out while a new one is made behind it: only the
+    very first request has to wait.
+    """
+
+    def __init__(self, scan: Callable[[int, str | None], list[Problem]], seconds: float) -> None:
+        self._scan = scan
+        self._seconds = seconds
+        self._lock = threading.Lock()
+        # days -> (when scanned, what was found, entities changed since)
+        self._results: dict[int, tuple[float, list[Problem], set[str]]] = {}
+        # days -> entities changed while its replacement is being made
+        self._refreshing: dict[int, set[str]] = {}
+
+    def get(self, days: int) -> list[Problem]:
+        # Held while scanning, so requests arriving together share one scan.
+        with self._lock:
+            cached = self._results.get(days)
+            if cached is None:
+                cached = (time.monotonic(), self._scan(days, None), set())
+            elif time.monotonic() - cached[0] >= self._seconds and days not in self._refreshing:
+                self._refreshing[days] = set()
+                threading.Thread(target=self._refresh, args=(days,), daemon=True).start()
+            scanned_at, found, changed = cached
+            for entity_id in changed:
+                others = [p for p in found if p.entity_id != entity_id]
+                found = rank_problems(others + self._scan(days, entity_id))
+            self._results[days] = (scanned_at, found, set())
+            return found
+
+    def _refresh(self, days: int) -> None:
+        try:
+            found = self._scan(days, None)
+        except Exception:
+            _LOGGER.exception("Problem scan failed; keeping the previous result")
+            with self._lock:
+                del self._refreshing[days]
+            return
+        with self._lock:
+            # What was corrected meanwhile may have been read before it was.
+            self._results[days] = (time.monotonic(), found, self._refreshing.pop(days))
+
+    def changed(self, entity_id: str) -> None:
+        # Waits for a first scan in progress, which may have read the old values.
+        with self._lock:
+            for _, _, entities in self._results.values():
+                entities.add(entity_id)
+            for entities in self._refreshing.values():
+                entities.add(entity_id)
+
+
 def current_user() -> str:
     """The Home Assistant user behind the Ingress request.
 
@@ -154,6 +242,9 @@ def create_app(
     # Its absence costs a restart after a correction, never correctness.
     home_assistant = ha_client if ha_client is not None else client_from_env()
     state = AddonState(config.state_dir)
+    adjustments = AdjustmentLog(config.state_dir)
+    accepted = AcceptedLevels(config.state_dir)
+    adjusting = threading.Lock()
     app.extensions["hr_db"] = db
     app.extensions["hr_state"] = state
 
@@ -211,10 +302,14 @@ def create_app(
         entity = db.get_entity(entity_id)
         return render_template(
             "entity.html",
-            active="entities",
+            # Not "entities": a highlighted tab reads as "you are here", and
+            # this one has to read as the way back.
+            active="entity",
             entity=serialise(entity),
             correctable=entity.sensor_type in CORRECTABLE_SENSOR_TYPES,
             is_counter=entity.sensor_type is SensorType.COUNTER,
+            # Shown inside the overview, which supplies the chrome around it.
+            embed=request.args.get("embed") == "1",
         )
 
     @app.route("/audit")
@@ -224,6 +319,116 @@ def create_app(
         return render_template("audit.html", active="audit")
 
     # -- API ---------------------------------------------------------------
+
+    def scan(days: int, entity_id: str | None) -> list[Problem]:
+        since = time.time() - days * 86400
+        started = time.monotonic()
+        rows = db.fetch_hourly_extremes(since, entity_id)
+        read = time.monotonic()
+        traits = db.fetch_sensor_traits(entity_id)
+        described_at = time.monotonic()
+        found = scan_hourly(rows, traits)
+        if entity_id is None:
+            _LOGGER.info(
+                "Problem scan of %d days took %.1fs: statistics %.1fs (%d rows), "
+                "sensor details %.1fs, judging %.1fs",
+                days,
+                time.monotonic() - started,
+                read - started,
+                len(rows),
+                described_at - read,
+                time.monotonic() - described_at,
+            )
+        return found
+
+    scans = ScanCache(scan, SCAN_CACHE_SECONDS)
+
+    def warm_scan() -> None:
+        """Make the first screen's scan before anyone asks for it."""
+        if not state.onboarding_complete:
+            return
+        try:
+            # Looking the entries up takes a few seconds too; `described` keeps them.
+            described(scans.get(DEFAULT_SCAN_DAYS))
+        except Exception:
+            _LOGGER.exception("Problem scan at start-up failed")
+
+    app.extensions["warm_scan"] = warm_scan
+
+    # Looking each listed entity up again took seconds on a small machine, long
+    # after the scan itself was cached. A rescan makes new Problem objects, so
+    # comparing those is enough to know when a description is out of date.
+    descriptions: dict[tuple[str, float], tuple[Problem, dict[str, Any] | None]] = {}
+
+    def describe(problem: Problem, looked_up: dict[str, Entity | None]) -> dict[str, Any] | None:
+        key = (problem.entity_id, problem.ts)
+        known = descriptions.get(key)
+        if known and known[0] is problem:
+            return known[1]
+        if problem.entity_id not in looked_up:
+            looked_up[problem.entity_id] = None
+            # Statistics outlive an entity that has since been removed.
+            with contextlib.suppress(NotFound):
+                looked_up[problem.entity_id] = db.get_entity(problem.entity_id)
+        entity = looked_up[problem.entity_id]
+        entry: dict[str, Any] | None = None
+        if entity:
+            entry = serialise(problem) | {
+                "friendly_name": entity.friendly_name,
+                "unit": entity.unit,
+                "is_counter": entity.sensor_type is SensorType.COUNTER,
+            }
+        descriptions[key] = (problem, entry)
+        return entry
+
+    describing = threading.Lock()
+
+    def described(found: list[Problem]) -> list[dict[str, Any]]:
+        # One at a time: a request arriving while the start-up scan describes
+        # its result then finds the entries ready instead of looking them up too.
+        with describing:
+            looked_up: dict[str, Entity | None] = {}
+            entries = (describe(problem, looked_up) for problem in found)
+            return list(itertools.islice(filter(None, entries), MAX_PROBLEMS))
+
+    @app.get("/api/problems")
+    def api_problems() -> Response:
+        days = request.args.get("days", default=DEFAULT_SCAN_DAYS, type=int)
+        days = min(max(days, 1), MAX_SCAN_DAYS)
+        levels = accepted.entries()
+        shown = [
+            p
+            for p in scans.get(days)
+            if not (p.entity_id in levels and levels[p.entity_id].covers(p.value))
+        ]
+        return jsonify(problems=described(shown), days=days, accepted=len(levels))
+
+    @app.post("/api/accepted-levels")
+    def api_accept_level() -> tuple[Response, int]:
+        """ "Not a problem": take this problem's level as ordinary for its sensor."""
+        body = request.get_json(silent=True) or {}
+        days = min(max(int(body.get("days") or DEFAULT_SCAN_DAYS), 1), MAX_SCAN_DAYS)
+        found = next(
+            (
+                p
+                for p in scans.get(days)
+                if p.entity_id == body.get("entity_id") and p.ts == body.get("ts")
+            ),
+            None,
+        )
+        if found is None:
+            raise NotFound("That problem is no longer listed.")
+        level = accepted.accept(found.entity_id, found.value, time.time(), current_user())
+        return jsonify(level=serialise(level)), 201
+
+    @app.get("/api/accepted-levels")
+    def api_list_accepted_levels() -> Response:
+        return jsonify(levels=serialise(list(accepted.entries().values())))
+
+    @app.delete("/api/accepted-levels/<path:entity_id>")
+    def api_reset_accepted_level(entity_id: str) -> Response:
+        accepted.reset(entity_id)
+        return jsonify(ok=True)
 
     @app.get("/api/health")
     def api_health() -> Response:
@@ -305,7 +510,7 @@ def create_app(
         threshold = request.args.get("threshold", default=DEFAULT_THRESHOLD, type=float)
 
         entity = db.get_entity(entity_id)
-        series = db.fetch_states(entity_id, start_ts, end_ts)
+        series = db.fetch_states(entity_id, start_ts, end_ts, limit=MAX_GRAPH_READINGS, newest=True)
         points = series.points
 
         # The requested range reaches further back than raw states survive
@@ -315,7 +520,8 @@ def create_app(
         # on an hourly average whose source row is already gone, so flagging
         # one would invite a click that goes nowhere.
         earliest_raw_ts = points[0].ts if points else end_ts
-        if earliest_raw_ts > start_ts:
+        # A cut-off range starts late because of the limit, not the recorder.
+        if earliest_raw_ts > start_ts and not series.truncated:
             metadata = db.get_statistics_metadata(entity_id)
             if metadata is not None:
                 statistics_rows = db.fetch_statistics(metadata.id, start_ts, earliest_raw_ts)
@@ -335,23 +541,221 @@ def create_app(
         else:
             candidates = []
         candidate_ts = {c.ts for c in candidates}
+        # An already corrected reading has been dealt with.
+        corrected_ts = {p.ts for p in points if p.correction_id}
+        suspects = [s for s in rank_suspects(readings, candidates) if s.ts not in corrected_ts]
 
-        serialised_points = []
-        for point, serialised in zip(points, serialise(points), strict=True):
-            serialised["is_candidate"] = point.ts in candidate_ts
-            serialised_points.append(serialised)
+        # Not serialise(): copying 100,000 dataclasses that way takes seconds.
+        serialised_points = [{**vars(p), "is_candidate": p.ts in candidate_ts} for p in points]
 
         return jsonify(
             entity=serialise(entity),
             start=start_ts,
             end=end_ts,
             points=serialised_points,
+            suspects=serialise(suspects[:MAX_SUSPECTS]),
             # The browser needs to know it is looking at part of the range, so
             # an absent outlier cannot be mistaken for a clean sensor.
             truncated=series.truncated,
             limit=series.limit,
             threshold=threshold,
         )
+
+    @app.get("/api/entities/<path:entity_id>/totals")
+    def api_totals(entity_id: str) -> Response:
+        """A counter's change per hour, from the running total in its statistics.
+
+        The problem scan judges these, and the readings graph cannot show them:
+        a total can jump where every reading is right.
+        """
+        end_ts = request.args.get("end", default=time.time(), type=float)
+        start_ts = request.args.get("start", default=end_ts - DEFAULT_RANGE_SECONDS, type=float)
+        metadata = db.get_statistics_metadata(entity_id)
+        if metadata is None or not metadata.has_sum:
+            return jsonify(changes=[], unit=None)
+        # From further back, so the first hour shown has one to be compared with.
+        rows = db.fetch_statistics(metadata.id, start_ts - TOTALS_LOOKBACK_SECONDS, end_ts)
+        totals = [(r.start_ts, float(r.sum)) for r in rows if r.sum is not None]
+        changes = [
+            {"ts": ts, "change": total - previous}
+            for (_, previous), (ts, total) in itertools.pairwise(totals)
+            if ts >= start_ts
+        ]
+        return jsonify(changes=changes, unit=metadata.unit_of_measurement)
+
+    def hour_change(metadata_id: int, hour_ts: float) -> float:
+        """How much the running total moved in the hour starting at `hour_ts`."""
+        rows = db.fetch_statistics(
+            metadata_id, hour_ts - TOTALS_LOOKBACK_SECONDS, hour_ts + HOURLY_SECONDS
+        )
+        totals = [(r.start_ts, float(r.sum)) for r in rows if r.sum is not None]
+        if len(totals) < 2 or totals[-1][0] != hour_ts:
+            raise NotFound("The statistics have no total to change for that hour.")
+        return totals[-1][1] - totals[-2][1]
+
+    def shown(metadata_id: int, hour_ts: float, expected: float) -> bool:
+        """Wait a little for Home Assistant's queued change to appear."""
+        for attempt in range(ADJUST_WAIT_ATTEMPTS):
+            if attempt:
+                time.sleep(ADJUST_WAIT_SECONDS)
+            if math.isclose(hour_change(metadata_id, hour_ts), expected, abs_tol=0.001):
+                return True
+        return False
+
+    def require_home_assistant() -> HomeAssistantClient:
+        if home_assistant is None:
+            raise ValidationError(
+                "Changing a total needs Home Assistant's API, which this app cannot reach."
+            )
+        return home_assistant
+
+    @app.post("/api/entities/<path:entity_id>/adjust-total")
+    def api_adjust_total(entity_id: str) -> tuple[Response, int]:
+        if not state.onboarding_complete:
+            raise ValidationError("Please complete onboarding first.")
+        body = request.get_json(silent=True) or {}
+        client = require_home_assistant()
+        metadata = db.get_statistics_metadata(entity_id)
+        if metadata is None or not metadata.has_sum:
+            raise ValidationError("This sensor has no running total.")
+        try:
+            hour_ts = float(body["ts"])
+            expected = float(body["expected_change"])
+        except (KeyError, TypeError, ValueError) as err:
+            raise ValidationError("ts and expected_change are required.") from err
+        new_change = float(hr_corrections.validate_new_value(body.get("new_change")))
+        if body.get("acknowledged") is not True:
+            raise ValidationError("Confirm that every later total moves with this one.")
+
+        # One at a time, so that a double click cannot shift the totals twice.
+        with adjusting:
+            old_change = hour_change(metadata.id, hour_ts)
+            if not math.isclose(old_change, expected, abs_tol=0.001):
+                raise ConcurrentModification(
+                    "This hour changed since the page was loaded. Reload and check it again."
+                )
+            amount = new_change - old_change
+            if math.isclose(amount, 0, abs_tol=0.001):
+                raise ValidationError("That is what the hour already says.")
+            short_term = db.fetch_statistics(
+                metadata.id,
+                hour_ts - HOURLY_SECONDS,
+                hour_ts + HOURLY_SECONDS,
+                short_term=True,
+            )
+            entry = adjustments.add(
+                Adjustment(
+                    id=0,
+                    entity_id=entity_id,
+                    hour_ts=hour_ts,
+                    start_ts=start_of_jump(short_term, hour_ts, amount),
+                    old_change=old_change,
+                    new_change=new_change,
+                    unit=metadata.unit_of_measurement,
+                    created_at=time.time(),
+                    created_by=current_user(),
+                )
+            )
+            try:
+                client.adjust_sum_statistics(
+                    statistic_id=entity_id,
+                    start_ts=entry.start_ts,
+                    adjustment=amount,
+                    unit=metadata.unit_of_measurement,
+                )
+            except HomeAssistantApiError as err:
+                # A lost reply does not mean nothing happened: look first.
+                if not shown(metadata.id, hour_ts, new_change):
+                    adjustments.remove(entry.id)
+                    return jsonify(error=str(err), kind="home_assistant"), 503
+            applied = shown(metadata.id, hour_ts, new_change)
+            scans.changed(entity_id)
+        return jsonify(adjustment=serialise(entry), applied=applied), 201
+
+    @app.get("/api/adjustments")
+    def api_list_adjustments() -> Response:
+        return jsonify(adjustments=serialise(list(reversed(adjustments.entries()))))
+
+    @app.post("/api/adjustments/<int:adjustment_id>/undo")
+    def api_undo_adjustment(adjustment_id: int) -> tuple[Response, int]:
+        client = require_home_assistant()
+        with adjusting:
+            entry = next((e for e in adjustments.entries() if e.id == adjustment_id), None)
+            if entry is None:
+                raise NotFound("No such adjustment.")
+            if entry.undone_at is not None:
+                raise ConcurrentModification("This adjustment has already been undone.")
+            try:
+                client.adjust_sum_statistics(
+                    statistic_id=entry.entity_id,
+                    start_ts=entry.start_ts,
+                    adjustment=-entry.amount,
+                    unit=entry.unit,
+                )
+            except HomeAssistantApiError as err:
+                return jsonify(error=str(err), kind="home_assistant"), 503
+            adjustments.mark_undone(entry.id, time.time())
+            scans.changed(entry.entity_id)
+        return jsonify(ok=True), 200
+
+    @app.get("/api/entities/<path:entity_id>/chain")
+    def api_chain(entity_id: str) -> Response:
+        """The sensors this one is connected to, and what each did that hour."""
+        hour_ts = request.args.get("ts", type=float)
+        if hour_ts is None:
+            raise ValidationError("ts is required.")
+        sources = {name: traits.source for name, traits in db.fetch_sensor_traits().items()}
+        chain = chain_of(entity_id, sources)
+        if len(chain) < 2:
+            return jsonify(chain=[], advice=None)
+
+        def link(sensor: str, depth: int) -> dict[str, Any]:
+            entry: dict[str, Any] = {
+                "entity_id": sensor,
+                "depth": depth,
+                "friendly_name": None,
+                "current": sensor == entity_id,
+                "change": None,
+                "min": None,
+                "max": None,
+                "unit": None,
+            }
+            with contextlib.suppress(NotFound):
+                entry["friendly_name"] = db.get_entity(sensor).friendly_name
+            metadata = db.get_statistics_metadata(sensor)
+            if metadata is None:
+                return entry
+            entry["unit"] = metadata.unit_of_measurement
+            if metadata.has_sum:
+                with contextlib.suppress(NotFound):
+                    entry["change"] = hour_change(metadata.id, hour_ts)
+            else:
+                for row in db.fetch_statistics(metadata.id, hour_ts, hour_ts + HOURLY_SECONDS):
+                    entry["min"], entry["max"] = row.min, row.max
+            return entry
+
+        links = [link(sensor, depth) for sensor, depth in chain]
+        by_id = {entry["entity_id"]: entry for entry in links}
+        path = [by_id[entity_id]]
+        seen = {entity_id}
+        while (parent := sources.get(path[0]["entity_id"])) in by_id and parent not in seen:
+            path.insert(0, by_id[parent])
+            seen.add(str(parent))
+        advice = advise(
+            [
+                Hour(
+                    entry["entity_id"],
+                    entry["unit"],
+                    change=entry["change"],
+                    peak=max(
+                        (abs(v) for v in (entry["min"], entry["max"]) if v is not None),
+                        default=None,
+                    ),
+                )
+                for entry in path
+            ]
+        )
+        return jsonify(chain=links, advice=serialise(advice) if advice else None)
 
     @app.get("/api/entities/<path:entity_id>/cascade-scope")
     def api_cascade_scope(entity_id: str) -> Response:
@@ -395,6 +799,7 @@ def create_app(
             note=body.get("note"),
             created_by=current_user(),
         )
+        scans.changed(correction.entity_id)
         # The database is already correct. This only refreshes Home
         # Assistant's in-memory statistics, and its failure is not the
         # correction's failure — the UI turns it into "restart to see the
@@ -411,7 +816,22 @@ def create_app(
     @app.post("/api/corrections/<int:correction_id>/restore")
     def api_restore_correction(correction_id: int) -> Response:
         correction = db.restore_correction(correction_id, current_user())
+        scans.changed(correction.entity_id)
         return jsonify(correction=serialise(correction))
+
+    @app.post("/api/corrections/restore")
+    def api_restore_corrections() -> Response:
+        ids = (request.get_json(silent=True) or {}).get("ids")
+        if (
+            not isinstance(ids, list)
+            or not 0 < len(ids) <= MAX_RESTORE
+            or not all(type(i) is int for i in ids)
+        ):
+            raise ValidationError(f"Select between 1 and {MAX_RESTORE} corrections to restore.")
+        result = db.restore_corrections(ids, current_user())
+        for entity_id in result.entity_ids:
+            scans.changed(entity_id)
+        return jsonify(result=serialise(result))
 
     @app.get("/api/corrections/orphaned")
     def api_orphaned_corrections() -> Response:
@@ -529,6 +949,7 @@ def create_app(
             note=body.get("note"),
             created_by=current_user(),
         )
+        scans.changed(entity_id)
         cache_refreshed_hours = hr_corrections.refresh_statistics_cache_bulk(
             db, home_assistant, result
         )

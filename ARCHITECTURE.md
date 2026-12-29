@@ -42,10 +42,18 @@ The distinction that governs how is the sensor type:
   so a correction cascades forward through every statistics row after it —
   potentially years of them — recalculating each from the one before it
   (`hr_statistics.py`). The scope (how many rows) is computed and shown to the
-  user before the correction is allowed to proceed.
+  user before the correction is allowed to proceed. A range correction writes
+  all its readings first and cascades once, from the earliest.
+  Only the corrected bucket and the next have their increase worked out from
+  the readings (`hr_statistics.shift_totals`); every later one keeps the
+  increase it was stored with, so adjusted totals are not undone.
 - **Unknown sensors** (no statistics of any kind) have nothing beyond the
   state value to keep in sync, so a correction there only ever touches
   `states`.
+
+Raw readings carry their own unit in `state_attributes`, which can differ from
+the unit in `statistics_meta`. Every adapter converts a reading to the latter
+(`hr_statistics.convert_unit`) before it goes into a statistics row.
 
 ## 3. Module reference
 
@@ -56,14 +64,16 @@ All production code is flat modules in `app/`, imported by bare name
 |---|---|---|
 | `history_repair.py` | Entry point. Builds the app, logs the startup gates, starts the MQTT publisher, serves it under gunicorn in-process. Holds `ADDON_VERSION`. | I/O |
 | `hr_config.py` | `AppConfig` / `DatabaseConfig` from the environment `run.sh` prepares. | Reads `os.environ` only |
-| `hr_models.py` | `Entity`, `StatePoint`, `Correction`, `HealthReport`, `SensorType`, `Quality`. | **Pure** |
+| `hr_models.py` | `Entity`, `StatePoint`, `HourlyExtreme`, `Correction`, `HealthReport`, `SensorType`, `Quality`. | **Pure** |
 | `hr_db.py` | The `DatabaseAdapter` interface and the error taxonomy every layer above catches. | **Pure** |
 | `hr_mariadb.py` | Implements the interface against recorder schema 28+, for MariaDB. | I/O |
 | `hr_sqlite.py` | Implements the interface for SQLite — Home Assistant's default recorder — including its own lock-retry loop, since SQLite's single-writer model means a `database is locked` error is expected, not exceptional. | I/O |
 | `hr_postgres.py` | Implements the interface for PostgreSQL, the third backend the recorder supports. Closest to `hr_mariadb.py` in shape; the dialect differences are listed in its module docstring, the sharpest being that an error aborts the whole transaction, so optional queries run inside a SAVEPOINT. | I/O |
 | `hr_corrections.py` | Whether a correction is allowed and what it should contain. No SQL, no HTTP. | **Pure** given its adapter |
+| `hr_adjustments.py` | The log of edits made directly to a running total (a file in the app's folder), and where in an hour to shift from. Home Assistant does the shifting. | No SQL, no HTTP |
+| `hr_chain.py` | Which sensors are calculated from which, from their `source` attribute. | **Pure** |
 | `hr_statistics.py` | The 5-minute (time-weighted) and hourly statistics arithmetic, and the counter cascade. Verified against a real Home Assistant, not derived from the schema alone. | **Pure** |
-| `hr_outliers.py` | Automatic candidate detection — a rolling-window Hampel filter (local median/MAD). | **Pure** |
+| `hr_outliers.py` | Automatic candidate detection — a rolling-window Hampel filter (local median/MAD) — the ranking of those candidates into a suspect list, and the scan of hourly statistics across every sensor. | **Pure** |
 | `hr_sql_utils.py` | Small dialect-agnostic SQL fragments shared by more than one adapter. | **Pure** |
 | `hr_state.py` | The onboarding flag, persisted as JSON under `/config`. | Filesystem |
 | `hr_discovery.py` | Finds a MariaDB or MQTT service Supervisor already knows about, via its `/services/*` API — used in preference to manually entered connection details when present. | I/O |
@@ -113,6 +123,11 @@ user never saw.
 Restore is the mirror image, with one addition: it refuses when the row no
 longer holds the corrected value. That is the backup-restore case — putting the
 "original" back would destroy whatever is there now.
+
+Several corrections are restored in one transaction, newest first, because a
+measurement correction stored the statistics as it found them. A counter is
+rebuilt once, from its earliest restored reading. One that is refused is
+reported and skipped.
 
 ### Lock contention
 
@@ -185,6 +200,21 @@ must work on an isolated network.
 Every request is built relative to `window.HR_BASE`, which Flask fills in from
 the Ingress-aware `SCRIPT_NAME`. Hardcoding `/api/...` would break the moment
 the page is served under `/api/hassio_ingress/<token>/`.
+
+The first screen holds the problem list (`problems.js`, `/api/problems`) and
+the entity table. In the overview a sensor opens under its row (`inline.js`) as a frame on
+`/entity/<id>?embed=1`: the same page without header or picker, with the forms in
+the flow below the graph. The frame reports its height, toasts and changes to the
+overview with `postMessage`. A sensor's page is a workspace: a picker (`sidebar.js`), the
+graph with its ranked suspects, and a correction form that sits beside the
+graph on a wide screen and below it on a narrow one.
+
+`hr_web.py` keeps the scan's result (`ScanCache`); a correction or restore marks
+only its own entity to be scanned again. The first scan is started in the worker
+when the app starts. A result older than ten minutes is still served while a
+thread makes its replacement. The graph is sent up to 100,000 readings, the
+newest when a range holds more; the browser keeps them all and draws a thinned
+line.
 
 ## 9. Testing
 

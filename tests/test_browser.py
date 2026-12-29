@@ -15,22 +15,31 @@ Skipped unless Playwright and its browser are installed:
 
     .venv-check/bin/python -m pip install pytest-playwright
     .venv-check/bin/playwright install chromium
+
+The engine is Chromium unless HR_BROWSER says otherwise, for a run in Safari's:
+
+    .venv-check/bin/playwright install webkit
+    HR_BROWSER=webkit .venv-check/bin/python -m pytest tests/test_browser.py
 """
 
 from __future__ import annotations
 
 import itertools
+import os
 import re
 import threading
 import time
 from collections.abc import Iterator
+from socketserver import ThreadingMixIn
 from typing import Any
-from wsgiref.simple_server import WSGIRequestHandler, make_server
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 import pytest
 
 from hr_fakes import SEED_TIMESTAMPS, FakeAdapter
-from hr_models import Quality, SensorType
+from hr_models import Quality, SensorTraits, SensorType
+
+BROWSER = os.environ.get("HR_BROWSER", "chromium")
 
 playwright_api = pytest.importorskip("playwright.sync_api")
 sync_playwright = playwright_api.sync_playwright
@@ -44,6 +53,13 @@ class _QuietHandler(WSGIRequestHandler):
         pass
 
 
+class _ThreadedServer(ThreadingMixIn, WSGIServer):
+    """One thread a request: a browser opens several connections at once, and
+    WebKit waits on all of them, so a slow response must not block the rest."""
+
+    daemon_threads = True
+
+
 @pytest.fixture
 def live_server(app: Any) -> Iterator[str]:
     """Serve the Flask app on an ephemeral port for the duration of a test.
@@ -51,7 +67,9 @@ def live_server(app: Any) -> Iterator[str]:
     Port 0 lets the OS choose a free port, so parallel workers cannot collide
     on a fixed one.
     """
-    server = make_server("127.0.0.1", 0, app, handler_class=_QuietHandler)
+    server = make_server(
+        "127.0.0.1", 0, app, server_class=_ThreadedServer, handler_class=_QuietHandler
+    )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -64,7 +82,7 @@ def live_server(app: Any) -> Iterator[str]:
 @pytest.fixture
 def page(live_server: str) -> Iterator[Any]:
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
+        browser = getattr(playwright, BROWSER).launch()
         context = browser.new_context(viewport={"width": 1280, "height": 900})
         browser_page = context.new_page()
         errors: list[str] = []
@@ -182,7 +200,7 @@ class TestNoHorizontalOverflow:
         base = f"http://127.0.0.1:{server.server_port}"
         try:
             with sync_playwright() as playwright:
-                browser = playwright.chromium.launch()
+                browser = getattr(playwright, BROWSER).launch()
                 page = browser.new_page()
                 page.set_viewport_size({"width": width, "height": 900})
                 page.goto(base, wait_until="networkidle")
@@ -354,8 +372,80 @@ class TestEntityBrowser:
     def test_an_entity_links_through_to_its_graph(self, page: Any) -> None:
         _goto(page, "/")
         page.click(f"a[href*='{ENTITY}']")
-        page.wait_for_load_state("networkidle")
-        expect(page.locator("h1")).to_contain_text(ENTITY)
+        # It opens under its row, in the overview, rather than replacing it.
+        frame = page.frame_locator("tr.detail iframe")
+        expect(frame.locator("h1")).to_contain_text(ENTITY)
+        expect(page.locator("#search")).to_be_visible()
+        page.click("tr.detail >> text=Close")
+        expect(page.locator("tr.detail")).to_have_count(0)
+
+    def test_an_open_sensor_lines_up_with_the_cards_on_a_phone(self, page: Any) -> None:
+        page.set_viewport_size({"width": 375, "height": 812})
+        _goto(page, "/")
+        page.click(f"a[href*='{ENTITY}']")
+        expect(page.frame_locator("tr.detail iframe").locator("h1")).to_be_visible()
+        edges = page.evaluate(
+            """() => ['#entity-rows tr:not(.detail)', 'tr.detail'].map((s) => {
+                const r = document.querySelector(s).getBoundingClientRect();
+                return [r.left, r.right];
+            })"""
+        )
+        # The open sensor has the same left and right edge as the cards.
+        assert abs(edges[0][0] - edges[1][0]) <= 3
+        assert abs(edges[0][1] - edges[1][1]) <= 3
+        assert page.evaluate("() => document.documentElement.scrollWidth") <= 375
+
+    def test_escape_closes_an_open_sensor_and_returns_to_its_row(self, page: Any) -> None:
+        _goto(page, "/")
+        link = page.locator(f"#entity-rows a[href*='{ENTITY}']")
+        link.click()
+        frame = page.frame_locator("tr.detail iframe")
+        expect(frame.locator("h1")).to_be_visible()
+        # From inside the sensor, and from the overview around it.
+        frame.locator("h1").click()
+        page.keyboard.press("Escape")
+        expect(page.locator("tr.detail")).to_have_count(0)
+        expect(link).to_be_focused()
+        link.click()
+        expect(frame.locator("h1")).to_be_visible()
+        page.locator("h1").first.click()
+        page.keyboard.press("Escape")
+        expect(page.locator("tr.detail")).to_have_count(0)
+
+    def test_back_closes_an_open_sensor_and_forward_opens_it_again(self, page: Any) -> None:
+        _goto(page, "/")
+        page.click(f"a[href*='{ENTITY}']")
+        expect(page.locator("tr.detail")).to_have_count(1)
+        assert ENTITY in page.url
+        page.go_back()
+        expect(page.locator("tr.detail")).to_have_count(0)
+        assert "#open=" not in page.url
+        page.go_forward()
+        expect(page.locator("tr.detail")).to_have_count(1)
+        # Close uses the same step, so Back afterwards stays in the app.
+        page.click("tr.detail >> text=Close")
+        expect(page.locator("tr.detail")).to_have_count(0)
+        assert page.url.rstrip("/").split("/")[-1] == "" or "#open=" not in page.url
+
+    def test_the_bar_names_the_open_sensor(self, page: Any) -> None:
+        _goto(page, "/")
+        page.click(f"a[href*='{ENTITY}']")
+        expect(page.locator("tr.detail .detail-title")).to_contain_text("living")
+
+    def test_the_close_button_is_on_the_right_and_large_enough_on_a_phone(self, page: Any) -> None:
+        page.set_viewport_size({"width": 375, "height": 812})
+        _goto(page, "/")
+        page.click(f"a[href*='{ENTITY}']")
+        button = page.locator("tr.detail .detail-bar button")
+        expect(button).to_be_visible()
+        box = button.bounding_box()
+        assert box is not None
+        assert box["height"] >= 44
+        assert box["x"] + box["width"] > 375 / 2
+
+    def test_an_open_sensor_is_opened_again_from_the_address(self, page: Any) -> None:
+        _goto(page, f"/#open={ENTITY}")
+        expect(page.frame_locator("tr.detail iframe").locator("h1")).to_contain_text(ENTITY)
 
     def test_the_entity_table_fits_a_phone_screen_without_page_overflow(self, page: Any) -> None:
         page.set_viewport_size({"width": 375, "height": 812})  # iPhone-sized
@@ -457,11 +547,12 @@ class TestEntityBrowser:
         expect(page.locator("tr", has_text=ENTITY)).to_have_count(0)
 
         page.click("a[href*='sensor.garden_humidity']")
-        page.wait_for_load_state("networkidle")
-        expect(page.locator("h1")).to_contain_text("sensor.garden_humidity")
-
-        page.click("#back-to-entities")
-        page.wait_for_load_state("networkidle")
+        expect(page.frame_locator("tr.detail iframe").locator("h1")).to_contain_text(
+            "sensor.garden_humidity"
+        )
+        # The search is untouched while a sensor is open, and after closing it.
+        expect(page.locator("#search")).to_have_value("garden")
+        page.click("tr.detail >> text=Close")
         expect(page.locator("#search")).to_have_value("garden")
         expect(page.locator("tr", has_text="sensor.garden_humidity")).to_be_visible()
         expect(page.locator("tr", has_text=ENTITY)).to_have_count(0)
@@ -487,11 +578,9 @@ class TestEntityBrowser:
         first_row_text = first_row.inner_text()
 
         first_row.locator("a").first.click()
-        page.wait_for_load_state("networkidle")
-        expect(page.locator("h1")).to_be_visible()
-
-        page.click("#back-to-entities")
-        page.wait_for_load_state("networkidle")
+        expect(page.frame_locator("tr.detail iframe").locator("h1")).to_be_visible()
+        page.click("tr.detail >> text=Close")
+        expect(page.locator("tr.detail")).to_have_count(0)
         expect(page.locator("#page-info")).to_contain_text("51–")
         assert page.locator("#entity-rows tr").first.inner_text() == first_row_text
 
@@ -725,7 +814,7 @@ class TestGraphPage:
         # unlike the entities and corrections tables, which stack cleanly.
         page.set_viewport_size({"width": 375, "height": 812})
         _goto(page, f"/entity/{ENTITY}")
-        expect(page.locator("#back-to-entities")).to_be_visible()
+        expect(page.locator("#picker-toggle")).to_be_visible()
 
         body_width = page.evaluate("() => document.documentElement.scrollWidth")
         assert body_width <= 375
@@ -825,9 +914,16 @@ class TestGraphPage:
         page.select_option("#range", "2592000")  # 30 days, reaches past the seeded gap
         page.wait_for_timeout(300)
 
-        expect(page.locator("#backfill-notice")).to_be_visible()
-        expect(page.locator("#backfill-notice")).to_contain_text("hourly averages")
-        expect(page.locator("#backfill-notice")).to_contain_text("not corrected")
+        # Only what can be corrected is drawn until the averages are asked for.
+        expect(page.locator("#backfill-notice")).to_contain_text("No readings before")
+        plotted = (
+            "() => Chart.getChart(document.getElementById('chart'))"
+            ".data.datasets[0].data.map(p => p.source)"
+        )
+        assert set(page.evaluate(plotted)) == {"state"}
+
+        page.click("#backfill-toggle")
+        expect(page.locator("#backfill-notice")).to_contain_text("view only")
 
         sources = page.evaluate(
             "() => Chart.getChart(document.getElementById('chart'))"
@@ -869,7 +965,7 @@ class TestGraphPage:
         adapter.add_statistics_metadata("sensor.energy_total", mean_type=0, has_sum=True)
         adapter.add_state("sensor.energy_total", 9, 1_700_000_000.0, "999999.0")
         _goto(page, "/entity/sensor.energy_total")
-        expect(page.locator(".notice", has_text="This is a counter")).to_be_visible()
+        expect(page.locator(".notice", has_text="Counter.")).to_be_visible()
 
     def test_truncation_is_announced_when_the_range_holds_more(
         self, page: Any, adapter: FakeAdapter, monkeypatch: Any
@@ -878,18 +974,20 @@ class TestGraphPage:
 
         real = adapter.fetch_states
 
-        def _small(entity_id: str, start: float, end: float, limit: int = 20000) -> StateSeries:
+        def _small(
+            entity_id: str, start: float, end: float, limit: int = 20000, **_: Any
+        ) -> StateSeries:
             return real(entity_id, start, end, limit=2)
 
         monkeypatch.setattr(adapter, "fetch_states", _small)
         _goto(page, f"/entity/{ENTITY}")
         notice = page.locator("#truncation-notice")
         expect(notice).to_be_visible()
-        expect(notice).to_contain_text("there are more")
+        expect(notice).to_contain_text("Showing the newest 2 readings")
 
     def test_the_seeded_outlier_is_highlighted_as_a_candidate(self, page: Any) -> None:
         _goto(page, f"/entity/{ENTITY}")
-        expect(page.locator("#point-count")).to_contain_text("flagged")
+        expect(page.locator("#point-count")).to_contain_text("suspect")
 
         flagged = page.evaluate(
             "() => Chart.getChart(document.getElementById('chart'))"
@@ -929,13 +1027,34 @@ class TestGraphPage:
         # Proof the slider reaches the API at all, independent of any
         # particular fixture's deviation numbers.
         _goto(page, f"/entity/{ENTITY}")
-        expect(page.locator("#point-count")).to_contain_text("flagged")
+        expect(page.locator("#point-count")).to_contain_text("suspect")
 
         slider = page.locator("#sensitivity")
         with page.expect_request(lambda r: "threshold=6.5" in r.url):
             slider.fill("6.5")
             slider.dispatch_event("input")
-        expect(page.locator("#sensitivity-value")).to_have_text("6.5")
+        expect(slider).to_have_attribute("aria-valuetext", "Threshold 6.5")
+
+    def test_the_range_buttons_show_and_set_the_range(self, page: Any) -> None:
+        _goto(page, f"/entity/{ENTITY}")
+        seven = page.locator("#range-buttons button[data-range='604800']")
+        expect(seven).to_have_attribute("aria-pressed", "true")
+        with page.expect_request(lambda r: "/states" in r.url):
+            page.click("#range-buttons button[data-range='86400']")
+        expect(page.locator("#range")).to_have_value("86400")
+        expect(seven).to_have_attribute("aria-pressed", "false")
+        expect(page.locator("#range-buttons button[data-range='86400']")).to_have_attribute(
+            "aria-pressed", "true"
+        )
+
+    def test_the_listed_hour_can_be_returned_to(self, page: Any) -> None:
+        hour = int(time.time() // 3600 - 30) * 3600
+        _goto(page, f"/entity/{ENTITY}?at={hour}")
+        expect(page.locator("#to-listed")).to_be_hidden()
+        page.click("#range-next")
+        expect(page.locator("#to-listed")).to_be_visible()
+        page.click("#to-listed")
+        expect(page.locator("#to-listed")).to_be_hidden()
 
     def test_raising_sensitivity_clears_a_borderline_candidate(
         self, page: Any, adapter: FakeAdapter
@@ -954,13 +1073,13 @@ class TestGraphPage:
             adapter.add_state("sensor.borderline", 100 + i, base_ts + i * 300, str(value))
 
         _goto(page, "/entity/sensor.borderline")
-        expect(page.locator("#point-count")).to_contain_text("1 flagged")
+        expect(page.locator("#point-count")).to_contain_text("1 suspect")
 
         slider = page.locator("#sensitivity")
         with page.expect_request(lambda r: "threshold=5" in r.url):
             slider.fill("5")
             slider.dispatch_event("input")
-        expect(page.locator("#point-count")).not_to_contain_text("flagged")
+        expect(page.locator("#point-count")).not_to_contain_text("suspect")
 
 
 class TestRangeNavigation:
@@ -1148,7 +1267,7 @@ class TestCorrectionFlow:
         adapter.add_state(entity_id, 900, SEED_TIMESTAMPS[0], "5.0")
 
         _goto(page, f"/entity/{entity_id}")
-        expect(page.get_by_text("States-only correction")).to_be_visible()
+        expect(page.get_by_text("States only")).to_be_visible()
 
         found = page.evaluate(
             """() => {
@@ -1252,7 +1371,7 @@ class TestBulkCorrectionFlow:
         self._drag_select(page, base + 3.5 * 300, base + 7.5 * 300)
         expect(page.locator("#bulk-panel")).to_be_visible()
 
-        page.select_option("#bulk-strategy", "constant")
+        page.click("#bulk-strategy >> text=One value")
         page.fill("#bulk-value", "20.5")
         page.select_option("#bulk-quality", "bad_comm")
         page.click("#bulk-save")
@@ -1319,7 +1438,7 @@ class TestBulkCorrectionFlow:
         expect(page.locator("#bulk-cascade-warning")).to_be_visible()
 
         # The save button stays disabled until the cascade is acknowledged.
-        page.select_option("#bulk-strategy", "constant")
+        page.click("#bulk-strategy >> text=One value")
         page.fill("#bulk-value", "110.0")
         expect(page.locator("#bulk-save")).to_be_disabled()
         page.check("#bulk-cascade-ack")
@@ -1360,8 +1479,9 @@ class TestAuditPage:
         expect(row).to_contain_text("20.2")
         expect(row).to_contain_text("Spike")
 
-        page.click("button[data-restore]")
-        expect(page.locator("#toast")).to_contain_text("restored")
+        page.check("[data-id]")
+        page.click("#restore-selected")
+        expect(page.locator("#toast")).to_contain_text("Restored 1 reading.")
         assert adapter.states[2][2] == "-2000.0"
 
     def test_the_restored_timestamp_is_shown_in_local_time_not_a_raw_iso_string(
@@ -1387,8 +1507,9 @@ class TestAuditPage:
             created_by="pytest",
         )
         _goto(page, "/audit")
-        page.click("button[data-restore]")
-        expect(page.locator("#toast")).to_contain_text("restored")
+        page.check("[data-id]")
+        page.click("#restore-selected")
+        expect(page.locator("#toast")).to_contain_text("Restored 1 reading.")
 
         row = page.locator("tr", has_text=ENTITY)
         expect(row).to_contain_text("Restored")
@@ -1397,7 +1518,7 @@ class TestAuditPage:
         assert re.search(r"\d{1,2} \w{3} 2026", text), text
 
     @pytest.mark.parametrize("width", [700, 900, 1024, 1280])
-    def test_the_restore_button_fits_inside_its_own_cell(
+    def test_the_restore_tick_fits_inside_its_own_cell(
         self, page: Any, adapter: FakeAdapter, width: int
     ) -> None:
         # The action column was sized with a percentage (6% of the table's
@@ -1421,7 +1542,7 @@ class TestAuditPage:
         page.set_viewport_size({"width": width, "height": 900})
         _goto(page, "/audit")
         fits = page.evaluate("""() => {
-            const btn = document.querySelector('[data-restore]');
+            const btn = document.querySelector('[data-id]').closest('label');
             const td = btn.closest('td');
             return btn.getBoundingClientRect().right <= td.getBoundingClientRect().right + 0.5;
         }""")
@@ -1541,6 +1662,80 @@ class TestAuditPage:
         expect(page.locator("tbody tr", has_text=ENTITY)).to_have_count(0)
 
 
+class TestRestoreSelected:
+    """Ticked corrections are restored with one button."""
+
+    ENTITY_ID = "sensor.restore_many"
+
+    def _seed(self, adapter: FakeAdapter) -> None:
+        adapter.add_entity(self.ENTITY_ID, SensorType.MEASUREMENT)
+        for index in range(4):
+            adapter.add_state(self.ENTITY_ID, 950 + index, 1_700_000_000.0 + index * 60, "9.0")
+            adapter.apply_correction(
+                entity_id=self.ENTITY_ID,
+                state_id=950 + index,
+                expected_original="9.0",
+                new_value="1.0",
+                quality=Quality.SPIKE,
+                note=None,
+                created_by="pytest",
+            )
+
+    @pytest.mark.parametrize("width", [375, 1280])
+    def test_one_tick_takes_readings_saved_together(
+        self, page: Any, adapter: FakeAdapter, width: int
+    ) -> None:
+        self._seed(adapter)
+        page.set_viewport_size({"width": width, "height": 812})
+        _goto(page, "/audit")
+        expect(page.locator("#restore-selected")).to_be_disabled()
+        expect(page.locator("tr[data-group]").first).to_be_hidden()
+        page.check("[data-select-group]")
+        expect(page.locator("#restore-selected")).to_have_text("Restore selected (4)")
+        page.click("#restore-selected")
+        expect(page.locator("#toast")).to_contain_text("Restored 4 readings")
+        assert [adapter.states[950 + i][2] for i in range(4)] == ["9.0"] * 4
+
+    def test_select_all_takes_only_what_the_filter_shows(
+        self, page: Any, adapter: FakeAdapter
+    ) -> None:
+        self._seed(adapter)
+        adapter.apply_correction(
+            entity_id=ENTITY,
+            state_id=2,
+            expected_original="-2000.0",
+            new_value="20.2",
+            quality=Quality.SPIKE,
+            note=None,
+            created_by="pytest",
+        )
+        _goto(page, "/audit")
+        page.check("#select-all")
+        expect(page.locator("#restore-selected")).to_have_text("Restore selected (5)")
+        page.fill("#filter", "restore_many")
+        expect(page.locator("#restore-selected")).to_have_text("Restore selected (4)")
+        page.fill("#filter", "living")
+        expect(page.locator("#restore-selected")).to_be_disabled()
+        page.check("#select-all")
+        page.click("#restore-selected")
+        expect(page.locator("#toast")).to_contain_text("Restored 1 reading.")
+        assert adapter.states[2][2] == "-2000.0"
+        assert adapter.states[950][2] == "1.0"
+
+    def test_single_readings_can_be_picked_from_a_group(
+        self, page: Any, adapter: FakeAdapter
+    ) -> None:
+        self._seed(adapter)
+        _goto(page, "/audit")
+        page.click("[data-show]")
+        page.locator("[data-id]").first.check()
+        page.locator("[data-id]").last.check()
+        assert page.eval_on_selector("[data-select-group]", "b => b.indeterminate")
+        page.click("#restore-selected")
+        expect(page.locator("#toast")).to_contain_text("Restored 2 readings")
+        assert sorted(adapter.states[950 + i][2] for i in range(4)) == ["1.0", "1.0", "9.0", "9.0"]
+
+
 class TestOnboarding:
     def test_the_wizard_gates_on_backup_and_connection(self, fresh_app: Any) -> None:
         server = make_server("127.0.0.1", 0, fresh_app, handler_class=_QuietHandler)
@@ -1549,7 +1744,7 @@ class TestOnboarding:
         base = f"http://127.0.0.1:{server.server_port}"
         try:
             with sync_playwright() as playwright:
-                browser = playwright.chromium.launch()
+                browser = getattr(playwright, BROWSER).launch()
                 page = browser.new_page()
 
                 page.goto(base, wait_until="networkidle")
@@ -1791,3 +1986,720 @@ class TestCascadeGateStartsDisabledUnderWebkit:
         finally:
             server.shutdown()
             thread.join(timeout=5)
+
+
+class TestQuickUsability:
+    @pytest.mark.skipif(BROWSER != "chromium", reason="drives touch through Chromium's protocol")
+    def test_a_touch_drag_selects_a_range(self, live_server: str, adapter: FakeAdapter) -> None:
+        # Range selection listened for mouse events only, so on a phone a
+        # finger drag scrolled the page and selected nothing.
+        with sync_playwright() as playwright:
+            browser = getattr(playwright, BROWSER).launch()
+            context = browser.new_context(
+                viewport={"width": 390, "height": 844}, has_touch=True, is_mobile=True
+            )
+            page = context.new_page()
+            page.goto(f"{live_server}/entity/{ENTITY}", wait_until="networkidle")
+            page.click("#bulk-toggle")
+            page.locator("#chart").scroll_into_view_if_needed()
+            box = page.locator("#chart").bounding_box()
+            session = context.new_cdp_session(page)
+            y = box["y"] + box["height"] / 2
+
+            def touch(kind: str, x: float | None = None) -> None:
+                points = [] if x is None else [{"x": x, "y": y}]
+                session.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points})
+
+            touch("touchStart", box["x"] + 60)
+            for step in range(1, 9):
+                touch("touchMove", box["x"] + 60 + step * 25)
+            touch("touchEnd")
+            expect(page.locator("#bulk-panel")).to_be_visible()
+            browser.close()
+
+    def test_one_wild_value_does_not_flatten_the_graph(
+        self, page: Any, adapter: FakeAdapter
+    ) -> None:
+        entity_id = "sensor.wild"
+        adapter.add_entity(entity_id, SensorType.MEASUREMENT)
+        now = time.time()
+        for index in range(40):
+            value = "-2000.0" if index == 20 else f"{20 + index % 3 * 0.1:.1f}"
+            adapter.add_state(entity_id, 500 + index, now - (40 - index) * 60, value)
+        _goto(page, f"/entity/{entity_id}")
+        y_min = "() => Chart.getChart(document.getElementById('chart')).scales.y.min"
+        assert page.evaluate(y_min) > 0
+        expect(page.locator("#full-scale-row")).to_contain_text("1 off the graph")
+        page.check("#full-scale")
+        assert page.evaluate(y_min) <= -2000
+
+    def test_an_ordinary_series_offers_no_scale_toggle(self, page: Any) -> None:
+        _goto(page, "/entity/" + ENTITY)
+        expect(page.locator("#chart")).to_be_visible()
+        expect(page.locator("#full-scale-row")).to_be_hidden()
+
+
+class TestSuspectList:
+    ENTITY_ID = "sensor.suspects"
+
+    def _seed(self, adapter: FakeAdapter) -> None:
+        adapter.add_entity(self.ENTITY_ID, SensorType.MEASUREMENT)
+        now = time.time()
+        bad = {10: "55.0", 25: "-999.0"}
+        for index in range(40):
+            value = bad.get(index, f"{20 + index % 3 * 0.1:.1f}")
+            adapter.add_state(self.ENTITY_ID, 700 + index, now - (40 - index) * 60, value)
+
+    def test_fixing_one_moves_on_to_the_next(self, page: Any, adapter: FakeAdapter) -> None:
+        self._seed(adapter)
+        _goto(page, f"/entity/{self.ENTITY_ID}")
+        rows = page.locator("#suspect-list li")
+        expect(rows.first).to_contain_text("-999")
+        rows.first.get_by_role("button", name="Fix").click()
+        expect(page.locator("#p-new")).not_to_have_value("-999")
+        expect(page.locator("#p-quality")).to_have_value("spike")
+        page.click("#p-save")
+        expect(page.locator("#p-value")).to_have_text("55.0")
+        assert adapter.states[725][2] != "-999.0"
+
+
+CONTRAST_JS = """
+() => {
+  const parse = (s) => {
+    let m = s.match(/rgba?\\(([^)]+)\\)/);
+    if (m) { const p = m[1].split(/[ ,\\/]+/).filter(Boolean).map(Number); return [p[0], p[1], p[2], p.length > 3 ? p[3] : 1]; }
+    m = s.match(/color\\(srgb ([^)]+)\\)/);
+    if (m) { const p = m[1].split(/[ \\/]+/).filter(Boolean).map(Number); return [p[0]*255, p[1]*255, p[2]*255, p.length > 3 ? p[3] : 1]; }
+    return null;
+  };
+  const over = (top, bottom) => {
+    const a = top[3] + bottom[3] * (1 - top[3]);
+    return a === 0 ? [0, 0, 0, 0]
+      : [0, 1, 2].map((i) => (top[i] * top[3] + bottom[i] * bottom[3] * (1 - top[3])) / a).concat([a]);
+  };
+  const lum = (c) => {
+    const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+    return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]);
+  };
+  const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+  const page = dark ? [17, 20, 24, 1] : [245, 245, 245, 1];
+  const background = (el) => {
+    const layers = [];
+    for (let e = el; e; e = e.parentElement) {
+      const bg = parse(getComputedStyle(e).backgroundColor);
+      if (bg && bg[3] > 0) layers.push(bg);
+      if (bg && bg[3] >= 1) break;
+    }
+    return layers.reduceRight((acc, layer) => over(layer, acc), page);
+  };
+  const failures = [];
+  for (const el of document.querySelectorAll('body *')) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1 || el.closest('[hidden], .sr-only') || el.disabled) continue;
+    if (!['OPTION', 'SCRIPT', 'STYLE', 'CANVAS'].includes(el.tagName) &&
+        [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim())) {
+      const cs = getComputedStyle(el);
+      const bg = background(el);
+      let fg = parse(cs.color);
+      if (fg[3] < 1) fg = over(fg, bg);
+      const l1 = lum(fg), l2 = lum(bg);
+      const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      const large = parseFloat(cs.fontSize) >= 24 || (parseFloat(cs.fontSize) >= 18.66 && Number(cs.fontWeight) >= 700);
+      if (ratio < (large ? 3 : 4.5)) failures.push(el.tagName + '.' + el.className + ' ' + ratio.toFixed(2) + ' ' + el.textContent.trim().slice(0, 25));
+    }
+  }
+  return failures;
+}
+"""
+
+
+class TestProblemScan:
+    def test_a_problem_links_to_the_graph_around_it(self, page: Any, adapter: FakeAdapter) -> None:
+        entity_id = "sensor.scanned"
+        adapter.add_entity(entity_id, SensorType.MEASUREMENT)
+        adapter.add_statistics_metadata(entity_id, mean_type=1, has_sum=False)
+        first = (time.time() // 3600 - 200) * 3600
+        adapter.add_state(entity_id, 800, first, "20.0")
+        for hour in range(48):
+            high = 900.0 if hour == 10 else 21.0 + hour % 4
+            adapter.add_hourly_statistics(
+                entity_id, first + hour * 3600, mean=20.0, min=19.0, max=high
+            )
+        adapter.add_state(entity_id, 801, first + 10 * 3600 + 60, "900.0")
+
+        _goto(page, "/")
+        # Only unusual, not impossible, so it waits behind the button.
+        expect(page.locator("#problem-list li")).to_have_count(0)
+        page.click("#unusual-toggle")
+        expect(page.locator("#problem-list li")).to_have_count(1)
+        page.locator("#problem-list a.entity-link").click()
+        frame = page.frame_locator("#problem-list iframe")
+        expect(frame.locator("#range")).to_have_value("86400")
+        expect(frame.locator("#point-count")).to_contain_text("points plotted")
+        assert page.frames[-1].evaluate(
+            "() => Chart.getChart(document.getElementById('chart')).data.datasets[0].data"
+            ".some((p) => p.value === 900)"
+        )
+
+    def test_the_list_is_refreshed_after_a_change(self, page: Any, adapter: FakeAdapter) -> None:
+        _goto(page, f"/entity/{ENTITY}")
+        expect(page.locator("#side-problems")).to_be_hidden()
+        with page.expect_request("**/api/problems"):
+            page.evaluate("() => document.dispatchEvent(new Event('hr:corrected'))")
+
+    def test_the_sensor_page_leads_back_to_the_overview(self, page: Any) -> None:
+        _goto(page, f"/entity/{ENTITY}")
+        expect(page.locator(".topbar nav a.on")).to_have_count(0)
+        page.click("#side-overview")
+        expect(page.locator("#problem-list")).to_be_attached()
+
+
+class TestWorkspace:
+    def test_the_sidebar_moves_between_sensors(self, page: Any, adapter: FakeAdapter) -> None:
+        adapter.add_entity("sensor.other")
+        _goto(page, f"/entity/{ENTITY}")
+        page.fill("#side-search", "other")
+        expect(page.locator("#side-list a")).to_have_count(1)
+        page.locator("#side-list a").click()
+        expect(page.locator("h1")).to_contain_text("sensor.other")
+        expect(page.locator("#side-list a")).to_have_attribute("aria-current", "page")
+
+    def test_on_a_phone_the_sidebar_is_a_drawer(self, page: Any) -> None:
+        page.set_viewport_size({"width": 390, "height": 844})
+        _goto(page, f"/entity/{ENTITY}")
+        expect(page.locator("#sidebar")).to_be_hidden()
+        page.click("#picker-toggle")
+        expect(page.locator("#sidebar")).to_be_visible()
+
+    def test_the_correction_form_leaves_the_graph_uncovered(
+        self, page: Any, adapter: FakeAdapter
+    ) -> None:
+        _goto(page, f"/entity/{ENTITY}")
+        page.click("#bulk-toggle")
+        box = page.locator("#chart").bounding_box()
+        page.mouse.move(box["x"] + 60, box["y"] + 100)
+        page.mouse.down()
+        page.mouse.move(box["x"] + box["width"] - 5, box["y"] + 100, steps=5)
+        page.mouse.up()
+        expect(page.locator("#bulk-panel")).to_be_visible()
+        # Chart.js resizes its canvas a frame or two after the layout changes.
+        page.wait_for_function(
+            "() => document.getElementById('chart').getBoundingClientRect().right"
+            " <= document.getElementById('bulk-panel').getBoundingClientRect().left + 1"
+        )
+
+    def test_on_a_phone_the_form_leaves_the_graph_in_view(self, page: Any) -> None:
+        page.set_viewport_size({"width": 390, "height": 844})
+        _goto(page, f"/entity/{ENTITY}")
+        page.locator("#suspect-list button").first.click()
+        expect(page.locator("#panel")).to_be_visible()
+        page.wait_for_function(
+            "() => document.getElementById('chart').getBoundingClientRect().bottom"
+            " <= document.getElementById('panel').getBoundingClientRect().top + 1"
+        )
+
+    def test_selecting_a_range_does_not_select_page_text(self, page: Any) -> None:
+        _goto(page, f"/entity/{ENTITY}")
+        # An element with `auto` is as selectable as its parent, and WebKit
+        # reports `auto` rather than what it resolves to, so look upwards.
+        selectable = """(selector) => {
+            for (let e = document.querySelector(selector); e; e = e.parentElement) {
+                const style = getComputedStyle(e);
+                if ((style.userSelect || style.webkitUserSelect) === 'none') return false;
+            }
+            return true; }"""
+        assert not page.evaluate(selectable, ".chart-wrap")
+        assert page.evaluate(selectable, "h1")
+        page.click("#bulk-toggle")
+        assert not page.evaluate(selectable, "h1")
+        assert page.evaluate(selectable, "#bulk-note")
+        page.click("#bulk-toggle")
+        assert page.evaluate(selectable, "h1")
+
+    def test_a_typed_comma_shows_what_will_be_saved(self, page: Any) -> None:
+        _goto(page, f"/entity/{ENTITY}")
+        page.click("#bulk-toggle")
+        page.evaluate(
+            """() => { const i = document.getElementById('p-new');
+                i.value = '21,5'; i.dispatchEvent(new Event('input')); }"""
+        )
+        expect(page.locator("#p-new-hint")).to_have_text("Will be saved as 21.5")
+
+    def test_on_a_phone_the_save_button_is_in_view_and_says_why_not(
+        self, page: Any, adapter: FakeAdapter
+    ) -> None:
+        page.set_viewport_size({"width": 390, "height": 664})
+        adapter.add_entity("sensor.meter", SensorType.COUNTER)
+        now = time.time()
+        for index in range(20):
+            adapter.add_state("sensor.meter", 3000 + index, now - (20 - index) * 3600, str(index))
+        _goto(page, "/entity/sensor.meter")
+        page.click("#bulk-toggle")
+        page.locator("#chart").scroll_into_view_if_needed()
+        box = page.locator("#chart").bounding_box()
+        y = box["y"] + box["height"] / 2
+        page.mouse.move(box["x"] + box["width"] * 0.3, y)
+        page.mouse.down()
+        page.mouse.move(box["x"] + box["width"] * 0.6, y)
+        page.mouse.up()
+
+        expect(page.locator("#bulk-why")).to_have_text("Tick the box above to save.")
+        expect(page.locator("#bulk-save")).to_be_in_viewport()
+        page.check("#bulk-cascade-ack")
+        expect(page.locator("#bulk-why")).to_be_hidden()
+        expect(page.locator("#bulk-save")).to_be_enabled()
+
+
+class TestLongSeries:
+    ENTITY_ID = "sensor.long_series"
+
+    def test_every_reading_is_kept_while_the_line_is_thinned(
+        self, page: Any, adapter: FakeAdapter
+    ) -> None:
+        adapter.add_entity(self.ENTITY_ID, SensorType.MEASUREMENT)
+        adapter.add_statistics_metadata(self.ENTITY_ID, mean_type=1, has_sum=False)
+        start = time.time() - 6 * 86400
+        for index in range(8000):
+            # A long stretch far off the scale, which no neighbourhood flags.
+            value = "900.0" if 100 <= index < 140 else f"{20 + index % 7 * 0.1:.1f}"
+            adapter.add_state(self.ENTITY_ID, 2000 + index, start + index * 60, value)
+
+        _goto(page, f"/entity/{self.ENTITY_ID}")
+
+        expect(page.locator("#point-count")).to_contain_text("8000 of 8000")
+        expect(page.locator("#point-count")).to_contain_text("thinned")
+        drawn = page.evaluate(
+            "() => Chart.getChart(document.getElementById('chart')).data.datasets[0].data.length"
+        )
+        assert drawn <= 3000
+        first = page.locator("#suspect-list li").first
+        expect(first).to_contain_text("40 readings, up to 900.0")
+        first.get_by_role("button", name="Fix").click()
+        expect(page.locator("#bulk-total")).to_have_text("40")
+
+
+class TestRangeEditor:
+    """A range is proposed from a suspect and adjusted one reading at a time."""
+
+    ENTITY_ID = "sensor.bad_run"
+
+    def _seed(self, adapter: FakeAdapter) -> None:
+        adapter.add_entity(self.ENTITY_ID, SensorType.MEASUREMENT)
+        adapter.add_statistics_metadata(self.ENTITY_ID, mean_type=1, has_sum=False)
+        now = time.time()
+        bad = {20: "900.0", 21: "905.0", 22: "902.0"}
+        for index in range(40):
+            value = bad.get(index, f"{20 + index % 3 * 0.1:.1f}")
+            adapter.add_state(self.ENTITY_ID, 800 + index, now - (40 - index) * 60, value)
+
+    def _open(self, page: Any, adapter: FakeAdapter) -> None:
+        self._seed(adapter)
+        _goto(page, f"/entity/{self.ENTITY_ID}")
+        page.locator("#suspect-list button").first.click()
+        expect(page.locator("#bulk-panel")).to_be_visible()
+
+    def test_a_suspect_preselects_the_whole_bad_run(self, page: Any, adapter: FakeAdapter) -> None:
+        self._open(page, adapter)
+        expect(page.locator("#bulk-total")).to_have_text("3")
+        expect(page.locator("#bulk-start")).to_contain_text("900.0")
+        expect(page.locator("#bulk-end")).to_contain_text("902.0")
+
+        page.click("#bulk-save")
+        expect(page.locator("#toast")).to_contain_text("Corrected 3 readings")
+        for index in (20, 21, 22):
+            assert float(adapter.states[800 + index][2]) < 30
+        assert adapter.states[819][2] == "20.1"
+
+    def test_a_mixed_stretch_is_taken_whole_and_offered_a_sound_value(
+        self, page: Any, adapter: FakeAdapter
+    ) -> None:
+        for index, value in enumerate(["900.0", "-40.0", "905.0", "-41.0", "910.0", "-42.0"]):
+            adapter.add_state(self.ENTITY_ID, 900 + index, time.time() - 1170 + index * 5, value)
+        self._open(page, adapter)
+        expect(page.locator("#bulk-total")).to_have_text("9")
+        page.click("#bulk-strategy >> text=One value")
+        assert 19 < float(page.input_value("#bulk-value")) < 21
+
+    def test_each_end_moves_one_reading_at_a_time(self, page: Any, adapter: FakeAdapter) -> None:
+        self._open(page, adapter)
+        page.get_by_role("button", name="From 1 earlier").click()
+        page.get_by_role("button", name="To 10 later").click()
+        expect(page.locator("#bulk-total")).to_have_text("14")
+        page.get_by_role("button", name="From 10 later").click()
+        page.get_by_role("button", name="From 10 later").click()
+        expect(page.locator("#bulk-total")).to_have_text("1")
+        expect(page.get_by_role("button", name="From 1 later")).to_be_disabled()
+
+    def test_a_single_point_can_be_widened(self, page: Any, adapter: FakeAdapter) -> None:
+        self._open(page, adapter)
+        page.click("#bulk-panel-close")
+        page.evaluate(
+            """() => {
+                const chart = Chart.getChart(document.getElementById('chart'));
+                chart.options.onClick({}, [{ index: 5 }]);
+            }"""
+        )
+        page.click("#p-extend")
+        expect(page.locator("#panel")).to_be_hidden()
+        expect(page.locator("#bulk-total")).to_have_text("1")
+
+    def test_on_a_phone_the_extras_wait_behind_the_gear(
+        self, page: Any, adapter: FakeAdapter
+    ) -> None:
+        page.set_viewport_size({"width": 390, "height": 844})
+        self._open(page, adapter)
+        expect(page.locator("#sensitivity")).to_be_hidden()
+        expect(page.locator("#bulk-note")).to_be_hidden()
+        expect(page.locator("#bulk-save")).to_be_in_viewport()
+        page.click("#bulk-panel-close")
+        page.click("#more-toggle")
+        expect(page.locator("#sensitivity")).to_be_visible()
+
+
+class TestAxisDates:
+    TICKS = """() => Chart.getChart(document.getElementById('chart'))
+        .scales.x.ticks.map((t) => [].concat(t.label).join(' '))"""
+
+    def _seed(self, adapter: FakeAdapter, days: float) -> None:
+        adapter.add_entity("sensor.axis", SensorType.MEASUREMENT)
+        now = time.time()
+        for index in range(100):
+            adapter.add_state(
+                "sensor.axis", 900 + index, now - days * 86400 * (1 - index / 100), "1"
+            )
+
+    def test_a_long_range_is_labelled_with_days(self, page: Any, adapter: FakeAdapter) -> None:
+        self._seed(adapter, 6)
+        _goto(page, "/entity/sensor.axis")
+        labels = page.evaluate(self.TICKS)
+        assert labels and all(re.match(r"\d{1,2} \w{3} \d{4}$", label) for label in labels)
+
+    def test_a_short_range_still_says_which_day(self, page: Any, adapter: FakeAdapter) -> None:
+        self._seed(adapter, 0.9)
+        _goto(page, "/entity/sensor.axis")
+        labels = page.evaluate(self.TICKS)
+        assert re.match(r"\d\d:\d\d \d{1,2} \w{3}$", labels[0])
+
+
+class TestZoom:
+    SPAN = """() => { const x = Chart.getChart(document.getElementById('chart')).scales.x;
+        return (x.max - x.min) / 1000; }"""
+    PINCH = """([from, to]) => {
+        const canvas = document.getElementById('chart');
+        const box = canvas.getBoundingClientRect();
+        const send = (type, id, dx) => canvas.dispatchEvent(new PointerEvent(type, {
+            pointerType: 'touch', pointerId: id, isPrimary: id === 1, bubbles: true,
+            clientX: box.left + box.width / 2 + dx, clientY: box.top + box.height / 2 }));
+        send('pointerdown', 1, -from); send('pointerdown', 2, from);
+        send('pointermove', 1, -to); send('pointermove', 2, to);
+        send('pointerup', 1, -to); send('pointerup', 2, to);
+    }"""
+
+    def _open(self, page: Any, adapter: FakeAdapter) -> float:
+        adapter.add_entity("sensor.zoom", SensorType.MEASUREMENT)
+        now = time.time()
+        for index in range(300):
+            ts = now - 6 * 86400 * (1 - index / 300)
+            adapter.add_state("sensor.zoom", 2000 + index, ts, "1")
+        _goto(page, "/entity/sensor.zoom")
+        return float(page.evaluate(self.SPAN))
+
+    def test_spreading_two_fingers_zooms_in(self, page: Any, adapter: FakeAdapter) -> None:
+        before = self._open(page, adapter)
+        with page.expect_request("**/states?*"):
+            page.evaluate(self.PINCH, [50, 150])
+        expect(page.locator("#range")).to_have_value("zoom")
+        expect(page.locator("#chart-loading")).to_be_hidden()
+        assert page.evaluate(self.SPAN) < before / 2
+
+    def test_a_trackpad_pinch_zooms(self, page: Any, adapter: FakeAdapter) -> None:
+        before = self._open(page, adapter)
+        page.hover("#chart")
+        page.keyboard.down("Control")
+        with page.expect_request("**/states?*"):
+            page.mouse.wheel(0, -100)
+        page.keyboard.up("Control")
+        expect(page.locator("#chart-loading")).to_be_hidden()
+        assert page.evaluate(self.SPAN) < before / 2
+
+    def test_choosing_a_range_leaves_the_zoom(self, page: Any, adapter: FakeAdapter) -> None:
+        self._open(page, adapter)
+        page.evaluate(self.PINCH, [50, 150])
+        expect(page.locator("#range")).to_have_value("zoom")
+        page.select_option("#range", "604800")
+        expect(page.locator("#range option[value=zoom]")).to_have_count(0)
+
+
+class TestLookAtACounterProblem:
+    """The listed jump is in the running total, so that is graphed and marked."""
+
+    def test_the_jump_is_named_and_highlighted(self, page: Any, adapter: FakeAdapter) -> None:
+        entity_id = "sensor.jumping_meter"
+        hour = (time.time() // 3600 - 20) * 3600
+        adapter.add_entity(entity_id, SensorType.COUNTER, unit="Wh")
+        adapter.add_statistics_metadata(entity_id, has_sum=True)
+        for offset, total in enumerate((10.0, 20.0, 5020.0, 5030.0)):
+            start = hour + (offset - 2) * 3600
+            adapter.add_hourly_statistics(entity_id, start, sum=total)
+            adapter.add_state(entity_id, 900 + offset, start, "1.0")
+
+        _goto(page, f"/entity/{entity_id}?at={int(hour)}")
+
+        expect(page.locator("#totals-text")).to_contain_text("changes by 5,000")
+        tallest = page.evaluate(
+            """() => {
+                const chart = Chart.getChart(document.getElementById('totals-chart'));
+                const set = chart.data.datasets[0];
+                const top = set.data.reduce((a, b, i) => (b.y > set.data[a].y ? i : a), 0);
+                return [set.data[top].y, set.backgroundColor[top] !== set.backgroundColor[0]];
+            }"""
+        )
+        assert tallest == [5000, True]
+
+    def test_an_ordinary_visit_shows_the_readings_only(self, page: Any) -> None:
+        _goto(page, f"/entity/{ENTITY}")
+        expect(page.locator("#totals")).to_have_count(0)
+
+
+class TestAdjustTotalForm:
+    def test_the_button_needs_a_number_and_the_tick(self, page: Any, adapter: FakeAdapter) -> None:
+        entity_id = "sensor.meter_to_adjust"
+        hour = (time.time() // 3600 - 20) * 3600
+        adapter.add_entity(entity_id, SensorType.COUNTER, unit="Wh")
+        adapter.add_statistics_metadata(entity_id, has_sum=True)
+        for offset, total in enumerate((10.0, 5010.0)):
+            start = hour + (offset - 1) * 3600
+            adapter.add_hourly_statistics(entity_id, start, sum=total)
+            adapter.add_state(entity_id, 950 + offset, start, "1.0")
+
+        _goto(page, f"/entity/{entity_id}?at={int(hour)}")
+        button = page.locator("#adjust-save")
+        expect(button).to_be_disabled()
+        page.fill("#adjust-value", "27,5")
+        expect(button).to_be_disabled()
+        page.check("#adjust-ack")
+        expect(button).to_be_enabled()
+
+
+class TestOverviewKeepsCertainFaultsFirst:
+    def test_unusual_problems_wait_behind_a_button(self, page: Any, adapter: FakeAdapter) -> None:
+        now = time.time() // 3600 * 3600
+        adapter.add_entity("sensor.humidity", SensorType.MEASUREMENT)
+        adapter.add_statistics_metadata("sensor.humidity")
+        adapter.add_state("sensor.humidity", 800, now - 40 * 3600, "50")
+        for back in range(40, 0, -1):
+            adapter.add_hourly_statistics(
+                "sensor.humidity",
+                now - back * 3600,
+                mean=50.0,
+                min=-5.0 if back == 9 else 49.0,
+                max=51.0,
+            )
+        adapter.traits["sensor.humidity"] = SensorTraits("humidity", "%")
+
+        _goto(page, "/")
+        expect(page.locator("#problem-list li")).to_have_count(1)
+        expect(page.locator("#problem-list li").first).to_contain_text("sensor.humidity")
+        expect(page.locator("#problem-list a.entity-link")).to_have_count(1)
+
+    def test_close_returns_to_the_overview(self, page: Any) -> None:
+        _goto(page, f"/entity/{ENTITY}")
+        page.click("#close-entity")
+        page.wait_for_url(re.compile(r"/$"))
+        expect(page.locator("#problems-card")).to_be_visible()
+
+
+class TestReadableColours:
+    """Text keeps at least WCAG AA contrast, light and dark, listed and opened."""
+
+    @pytest.mark.parametrize("scheme", ["light", "dark"])
+    def test_text_contrast_meets_aa(self, live_server: str, scheme: str) -> None:
+        with sync_playwright() as playwright:
+            browser = getattr(playwright, BROWSER).launch()
+            context = browser.new_context(
+                color_scheme=scheme, viewport={"width": 1100, "height": 900}
+            )
+            page = context.new_page()
+            page.goto(live_server + "/", wait_until="networkidle")
+            assert page.evaluate(CONTRAST_JS) == []
+            page.locator(f"#entity-rows a[href*='{ENTITY}']").click()
+            expect(page.frame_locator("tr.detail iframe").locator("h1")).to_be_visible()
+            assert page.evaluate(CONTRAST_JS) == []
+            assert page.frames[-1].evaluate(CONTRAST_JS) == []
+            context.close()
+            browser.close()
+
+
+class TestEditingInsideTheOverview:
+    """Every change made from a sensor opened under its row reaches the data,
+    reports back to the overview and leaves the reader where they were."""
+
+    HUMIDITY = "sensor.humidity_e2e"
+
+    def _humidity(self, adapter: FakeAdapter) -> float:
+        """A humidity sensor with one impossible reading, which is also listed."""
+        now = time.time() // 3600 * 3600
+        adapter.add_entity(self.HUMIDITY, SensorType.MEASUREMENT)
+        adapter.add_statistics_metadata(self.HUMIDITY)
+        adapter.traits[self.HUMIDITY] = SensorTraits("humidity", "%")
+        for back in range(40, 0, -1):
+            adapter.add_hourly_statistics(
+                self.HUMIDITY,
+                now - back * 3600,
+                mean=50.0,
+                min=-8.0 if back == 9 else 49.0,
+                max=51.0,
+            )
+        for index in range(40):
+            ts = now - 20 * 3600 + index * 1800
+            adapter.add_state(self.HUMIDITY, 7000 + index, ts, "50.0")
+        bad_ts = now - 9 * 3600 + 600
+        adapter.add_state(self.HUMIDITY, 7100, bad_ts, "-8.0")
+        return now
+
+    def _open_from_the_list(self, page: Any) -> Any:
+        page.set_viewport_size({"width": 1280, "height": 520})  # short: the page scrolls
+        _goto(page, "/")
+        expect(page.locator("#problem-list li")).to_have_count(1)
+        page.locator("#problem-list a.entity-link").click()
+        frame = page.frame_locator("#problem-list iframe")
+        expect(frame.locator("#point-count")).to_contain_text("points plotted")
+        return frame
+
+    def _click_point(self, page: Any, match: str) -> None:
+        found = page.frames[-1].evaluate(
+            """(match) => {
+                const chart = Chart.getChart(document.getElementById('chart'));
+                const index = chart.data.datasets[0].data.findIndex((p) => eval(match));
+                if (index < 0) return false;
+                chart.options.onClick(null, [{ index }], chart);
+                return true;
+            }""",
+            match,
+        )
+        assert found, f"no point matching {match}"
+
+    def _stored(self, adapter: FakeAdapter, state_id: int) -> str:
+        return adapter.states[state_id][2]
+
+    def test_correct_then_restore_a_point_and_the_lists_follow(
+        self, page: Any, adapter: FakeAdapter
+    ) -> None:
+        self._humidity(adapter)
+        frame = self._open_from_the_list(page)
+        page.mouse.wheel(0, 200)
+        page.wait_for_timeout(300)
+        before = page.evaluate("() => window.scrollY")
+        assert before > 0
+
+        self._click_point(page, "p.value === -8")
+        frame.locator("#p-new").fill("50,5")
+        frame.locator("#p-save").click()
+        expect(page.locator("#toast")).to_contain_text("Correction saved")
+        assert self._stored(adapter, 7100) == "50.5"
+        expect(frame.locator("#point-count")).to_contain_text("1 corrected")
+        # Reading the new data did not send the reader back to the top.
+        assert page.evaluate("() => window.scrollY") > 0
+
+        self._click_point(page, "p.corrected")
+        frame.locator("#p-restore").click()
+        expect(page.locator("#toast")).to_contain_text("restored")
+        assert self._stored(adapter, 7100) == "-8.0"
+
+        # Closing hands the news to the overview, which lists again.
+        with page.expect_request("**/api/problems*"):
+            page.locator("#problem-list [data-close]").click()
+        expect(page.locator("#problem-list .detail")).to_have_count(0)
+
+    def test_correct_a_range_from_the_open_sensor(self, page: Any, adapter: FakeAdapter) -> None:
+        now = time.time() // 3600 * 3600
+        entity = "sensor.range_e2e"
+        adapter.add_entity(entity, SensorType.MEASUREMENT)
+        adapter.add_statistics_metadata(entity, mean_type=1, has_sum=False)
+        base = now - 7200
+        for i in range(12):
+            adapter.add_state(entity, 800 + i, base + i * 300, "-999.0" if 4 <= i <= 7 else "20.0")
+        page.set_viewport_size({"width": 1280, "height": 900})
+        _goto(page, "/")
+        page.locator(f"#entity-rows a[href*='{entity}']").click()
+        frame = page.frame_locator("tr.detail iframe")
+        expect(frame.locator("#point-count")).to_contain_text("points plotted")
+
+        frame.locator("#bulk-toggle").click()
+        frame.locator("#chart").scroll_into_view_if_needed()
+        coords = page.frames[-1].evaluate(
+            """([a, b]) => {
+                const chart = Chart.getChart(document.getElementById('chart'));
+                const rect = document.getElementById('chart').getBoundingClientRect();
+                return { x1: rect.left + chart.scales.x.getPixelForValue(a * 1000),
+                         x2: rect.left + chart.scales.x.getPixelForValue(b * 1000),
+                         y: rect.top + rect.height / 2 };
+            }""",
+            [base + 3.5 * 300, base + 7.5 * 300],
+        )
+        box = page.locator("tr.detail iframe").bounding_box()
+        assert box is not None
+        page.mouse.move(box["x"] + coords["x1"], box["y"] + coords["y"])
+        page.mouse.down()
+        page.mouse.move(box["x"] + coords["x2"], box["y"] + coords["y"], steps=8)
+        page.mouse.up()
+        expect(frame.locator("#bulk-panel")).to_be_visible()
+
+        frame.locator("#bulk-strategy >> text=One value").click()
+        frame.locator("#bulk-value").fill("21")
+        frame.locator("#bulk-save").click()
+        expect(page.locator("#toast")).to_contain_text("Corrected 4 readings")
+        for i in (4, 5, 6, 7):
+            assert float(self._stored(adapter, 800 + i)) == 21.0
+        for i in (0, 1, 2, 3, 8, 9, 10, 11):
+            assert self._stored(adapter, 800 + i) == "20.0"
+
+    def test_adjust_a_total_from_the_open_sensor(self, adapter: FakeAdapter, tmp_path: Any) -> None:
+        from hr_config import AppConfig, DatabaseConfig
+        from hr_web import create_app
+        from test_web import ShiftingHomeAssistant
+
+        entity = "sensor.meter_e2e"
+        hour = (time.time() // 3600 - 20) * 3600
+        adapter.add_entity(entity, SensorType.COUNTER, unit="Wh")
+        adapter.add_statistics_metadata(entity, has_sum=True)
+        for offset, total in enumerate((10.0, 20.0, 5020.0, 5030.0)):
+            start = hour + (offset - 2) * 3600
+            adapter.add_hourly_statistics(entity, start, sum=total)
+            adapter.add_state(entity, 900 + offset, start, "1.0")
+        config = AppConfig(
+            db_type="mariadb",
+            database=DatabaseConfig(host="x", port=1, name="x", user="x", password=""),
+            sqlite=None,
+            log_level="INFO",
+            state_dir=str(tmp_path),
+            port=1,
+            time_format="24",
+        )
+        home_assistant = ShiftingHomeAssistant(adapter)
+        application = create_app(config, adapter=adapter, ha_client=home_assistant)
+        application.extensions["hr_state"].update(onboarding_complete=True)
+        server = make_server("127.0.0.1", 0, application, handler_class=_QuietHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with sync_playwright() as playwright:
+                browser = getattr(playwright, BROWSER).launch()
+                page = browser.new_page(viewport={"width": 1280, "height": 900})
+                errors: list[str] = []
+                page.on("pageerror", lambda exc: errors.append(str(exc)))
+                base = f"http://127.0.0.1:{server.server_port}"
+                page.goto(f"{base}/#open={entity}&at={int(hour)}", wait_until="networkidle")
+                frame = page.frame_locator("tr.detail iframe")
+                expect(frame.locator("#totals-text")).to_contain_text("changes by 5,000")
+
+                frame.locator("#adjust-value").fill("30")
+                frame.locator("#adjust-ack").check()
+                frame.locator("#adjust-save").click()
+                expect(page.locator("#toast")).to_contain_text("adjust", ignore_case=True)
+                sums = [r.sum for r in sorted(adapter.hourly_rows, key=lambda r: r.start_ts)]
+                assert sums == [10.0, 20.0, 50.0, 60.0]
+                assert [call[0] for call in home_assistant.calls] == [entity]
+                assert not errors
+                browser.close()
+        finally:
+            server.shutdown()

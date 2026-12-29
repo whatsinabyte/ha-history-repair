@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 
 from hr_db import DatabaseAdapter
 from hr_ha_api import HomeAssistantApiError, HomeAssistantClient
@@ -45,6 +46,10 @@ CORRECTABLE_SENSOR_TYPES = frozenset(
     {SensorType.MEASUREMENT, SensorType.COUNTER, SensorType.UNKNOWN}
 )
 
+# A number typed with a decimal comma, which is all some keypads offer. One comma
+# and no point, so "1,234.5" stays refused rather than guessed at.
+_DECIMAL_COMMA = re.compile(r"[+-]?\d*,\d+")
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -69,6 +74,8 @@ def validate_new_value(raw: object) -> str:
     value = str(raw).strip()
     if not value:
         raise ValidationError("A corrected value is required.")
+    if _DECIMAL_COMMA.fullmatch(value):
+        value = value.replace(",", ".")
     try:
         number = float(value)
     except ValueError:

@@ -4,7 +4,7 @@
 {% block content %}
 <div id="orphaned-banner"></div>
 
-<div class="card">
+<div class="card audit-card">
   <div class="spread">
     <div>
       <h1>Corrections</h1>
@@ -17,6 +17,14 @@
       </label>
       <a href="#" id="export-csv" class="link-button" download>Export CSV</a>
     </div>
+  </div>
+
+  <input type="text" id="filter" placeholder="Filter: entity, reason, date, value…" autocomplete="off">
+  <p class="muted" id="list-limit" hidden>Showing the newest 500 corrections.</p>
+
+  <div class="restore-bar" id="restore-bar" hidden>
+    <label class="tick"><input type="checkbox" id="select-all"><span id="select-all-label">Select all</span></label>
+    <button type="button" class="danger" id="restore-selected" disabled>Restore selected</button>
   </div>
 
   <div class="table-scroll">
@@ -37,6 +45,12 @@
       </tbody>
     </table>
   </div>
+</div>
+
+<div class="card audit-card" id="adjustments" hidden>
+  <h2>Total adjustments</h2>
+  <p class="sub">Changes made to a counter’s running total.</p>
+  <ul id="adjustment-list"></ul>
 </div>
 {% endblock %}
 

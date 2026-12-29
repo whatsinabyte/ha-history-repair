@@ -27,6 +27,8 @@ below — rather than defining a third, redundant pair of data classes.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from hr_models import StatePoint, StatisticsRow
@@ -229,6 +231,131 @@ def cascade_sums(
         rebuilt.append(CounterBucket(bucket.start_ts, bucket.state, running_sum))
 
     return rebuilt
+
+
+def _increase(state: float | None, previous: float | None, total_increasing: bool) -> float:
+    """What moving from the previous reading to this one adds to the total."""
+    if state is None or previous is None:
+        return 0.0
+    # After a reset the cycle restarts at zero, so the whole reading is new.
+    return state if is_reset(state, previous, total_increasing) else state - previous
+
+
+def shift_totals(
+    rows: list[CounterBucket],
+    states: list[float | None],
+    affected: list[bool],
+    previous: CounterBucket | None,
+    previous_total: float | None = None,
+    total_increasing: bool = True,
+    copied: dict[float, CounterBucket] | None = None,
+) -> list[CounterBucket]:
+    """Apply a correction to consecutive running totals, changing only its own part.
+
+    `rows` are as stored; `states` their readings after the correction. An
+    affected row (the corrected one and the one after it) has its increase
+    worked out again from the readings. Every other row keeps the increase it
+    was stored with, whatever the readings suggest: that is where Home
+    Assistant's own reset handling and any adjustment to a total live.
+
+    `previous` is the stored row before the first, and `previous_total` its
+    total if that has already been rewritten. `copied` holds rows taken over
+    as they are, keyed by start: an hour from its last 5-minute row.
+    """
+    rebuilt: list[CounterBucket] = []
+    state_before = previous.state if previous else None
+    stored_before = previous.sum if previous else None
+    new_before = stored_before if previous_total is None else previous_total
+
+    for row, state, recalculate in zip(rows, states, affected, strict=True):
+        source = (copied or {}).get(row.start_ts)
+        if source is not None:
+            bucket = CounterBucket(row.start_ts, source.state, source.sum)
+        elif new_before is None or stored_before is None:
+            # The first row there is: its total is the zero point, which a
+            # correction puts back to zero.
+            bucket = CounterBucket(row.start_ts, state, 0.0 if recalculate else row.sum or 0.0)
+        else:
+            if recalculate or row.sum is None:
+                step = _increase(state, state_before, total_increasing)
+            else:
+                step = row.sum - stored_before
+            bucket = CounterBucket(row.start_ts, state, new_before + step)
+        rebuilt.append(bucket)
+        if bucket.state is not None:
+            state_before = bucket.state
+        if row.sum is not None:
+            stored_before = row.sum
+        if bucket.sum is not None:
+            new_before = bucket.sum
+
+    return rebuilt
+
+
+def affected_by(
+    starts: list[float], dirty: frozenset[float], before: float | None = None
+) -> list[bool]:
+    """Which rows a correction reaches: its own, and the next one there is.
+
+    `before` is the start of the row ahead of the first. A corrected time with
+    no row of its own (purged) still reaches the row that follows it.
+    """
+    corrected = sorted(dirty)
+    affected = []
+    previous = before
+    for start in starts:
+        # Anything corrected from the row before up to and including this one.
+        low = bisect_left(corrected, start if previous is None else previous)
+        affected.append(low < bisect_right(corrected, start))
+        previous = start
+    return affected
+
+
+# Units Home Assistant converts between when it compiles statistics, each as a
+# multiple of the first of its group.
+_UNIT_FACTORS: tuple[dict[str, float], ...] = (
+    {"Wh": 1, "mWh": 0.001, "kWh": 1e3, "MWh": 1e6, "GWh": 1e9, "TWh": 1e12,
+     "J": 1 / 3600, "kJ": 1 / 3.6, "MJ": 1e6 / 3600, "GJ": 1e9 / 3600,
+     "cal": 4.184 / 3600, "kcal": 4184 / 3600, "Mcal": 4.184e6 / 3600, "Gcal": 4.184e9 / 3600},
+    {"W": 1, "mW": 0.001, "kW": 1e3, "MW": 1e6, "GW": 1e9, "TW": 1e12},
+    {"L": 1, "mL": 0.001, "m³": 1e3, "ft³": 28.316846592, "CCF": 2831.6846592,
+     "gal": 3.785411784},
+    {"A": 1, "mA": 0.001},
+    {"V": 1, "µV": 1e-6, "mV": 0.001, "kV": 1e3, "MV": 1e6},
+    {"m": 1, "mm": 0.001, "cm": 0.01, "km": 1e3, "in": 0.0254, "ft": 0.3048,
+     "yd": 0.9144, "mi": 1609.344},
+    {"Pa": 1, "hPa": 100, "kPa": 1e3, "mbar": 100, "cbar": 1e3, "bar": 1e5,
+     "mmHg": 133.322387415, "inHg": 3386.389, "psi": 6894.757293168},
+)  # fmt: skip
+
+_TO_CELSIUS: dict[str, Callable[[float], float]] = {
+    "°C": lambda v: v,
+    "°F": lambda v: (v - 32) / 1.8,
+    "K": lambda v: v - 273.15,
+}
+_FROM_CELSIUS: dict[str, Callable[[float], float]] = {
+    "°C": lambda v: v,
+    "°F": lambda v: v * 1.8 + 32,
+    "K": lambda v: v + 273.15,
+}
+
+
+def convert_unit(value: float, unit: str | None, wanted: str | None) -> float:
+    """A reading in `unit`, expressed in the unit its statistics are kept in.
+
+    A sensor can change its unit (kWh one week, Wh the next) while its
+    statistics stay in one. A missing unit is taken to be the statistics' own.
+    Raises ValueError for two units with no known conversion: writing the
+    number unconverted would corrupt every total after it.
+    """
+    if unit is None or wanted is None or unit == wanted:
+        return value
+    if unit in _TO_CELSIUS and wanted in _FROM_CELSIUS:
+        return _FROM_CELSIUS[wanted](_TO_CELSIUS[unit](value))
+    for factors in _UNIT_FACTORS:
+        if unit in factors and wanted in factors:
+            return value * factors[unit] / factors[wanted]
+    raise ValueError(f"cannot convert a reading in {unit} to statistics kept in {wanted}")
 
 
 def backfill_from_statistics(

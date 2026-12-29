@@ -145,6 +145,10 @@ def serve(app: Any, port: int) -> None:
             self.cfg.set("access_log_format", '%(h)s "%(r)s" %(s)s %(b)s')
 
         def load(self) -> Any:
+            # Called in the worker process, which is where the result is kept.
+            warm = app.extensions.get("warm_scan")
+            if warm:
+                threading.Thread(target=warm, daemon=True).start()
             return app
 
     _Server().run()

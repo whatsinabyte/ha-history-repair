@@ -7,15 +7,19 @@ values), and its flags should track the sensitivity threshold monotonically.
 
 from __future__ import annotations
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from hr_models import HourlyExtreme, SensorTraits
 from hr_outliers import (
     _neighbourhood,
     _robust_deviation,
     _robust_ratio,
     detect_counter_outliers,
     detect_measurement_outliers,
+    rank_suspects,
+    scan_hourly,
 )
 from hr_statistics import Reading
 
@@ -284,3 +288,162 @@ class TestDetectCounterOutliers:
         readings = _readings(99999.0, 100.0, 105.0, 110.0)
         candidates = detect_counter_outliers(readings)
         assert readings[0].ts not in {c.ts for c in candidates}
+
+
+class TestRankSuspects:
+    @staticmethod
+    def _readings(values: list[float]) -> list[Reading]:
+        return [Reading(value=v, ts=float(i * 60)) for i, v in enumerate(values)]
+
+    def test_the_worst_departure_comes_first_with_a_replacement(self) -> None:
+        readings = self._readings([20.0, 20.1, 28.4, 20.1, 20.0, -2000.0, 20.2, 20.1])
+        suspects = rank_suspects(readings, detect_measurement_outliers(readings))
+        assert [s.value for s in suspects][:2] == [-2000.0, 28.4]
+        assert suspects[0].suggested == 20.1
+
+    def test_the_good_reading_after_a_counter_spike_is_not_listed(self) -> None:
+        readings = self._readings([10.0, 11.0, 12.0, 9999.0, 14.0, 15.0, 16.0])
+        suspects = rank_suspects(readings, detect_counter_outliers(readings))
+        assert [s.value for s in suspects] == [9999.0]
+        assert suspects[0].suggested == 13.0
+
+    @given(st.lists(st.floats(-1e6, 1e6), min_size=3, max_size=60))
+    def test_suspects_are_candidates_in_worst_first_order(self, values: list[float]) -> None:
+        readings = self._readings(values)
+        candidates = detect_measurement_outliers(readings)
+        suspects = rank_suspects(readings, candidates)
+        assert {s.ts for s in suspects} <= {c.ts for c in candidates}
+        departures = [s.departure for s in suspects]
+        assert departures == sorted(departures, reverse=True)
+
+
+class TestScanHourly:
+    @staticmethod
+    def _measurement(entity_id: str, highs: list[float]) -> list[HourlyExtreme]:
+        return [
+            HourlyExtreme(entity_id, i * 3600.0, 18.0 + i % 3, high, None)
+            for i, high in enumerate(highs)
+        ]
+
+    def test_only_the_sensor_with_the_wild_hour_is_listed(self) -> None:
+        steady = [21.0 + i % 4 for i in range(48)]
+        wild = [*steady[:20], 900.0, *steady[21:]]
+        rows = self._measurement("sensor.a", steady) + self._measurement("sensor.b", wild)
+        [problem] = scan_hourly(rows)
+        assert (problem.entity_id, problem.value, problem.ts) == ("sensor.b", 900.0, 72000.0)
+
+    def test_a_counter_jump_is_listed(self) -> None:
+        totals = [i * 2.0 for i in range(48)]
+        totals[30:] = [t + 500 for t in totals[30:]]
+        rows = [HourlyExtreme("sensor.e", i * 3600.0, None, None, t) for i, t in enumerate(totals)]
+        [problem] = scan_hourly(rows)
+        assert (problem.value, problem.ts) == (502.0, 30 * 3600.0)
+
+    def test_too_short_a_history_lists_nothing(self) -> None:
+        assert scan_hourly(self._measurement("sensor.a", [21.0, 900.0])) == []
+
+
+class TestImpossibleValues:
+    @staticmethod
+    def _rows(values: list[float], entity_id: str = "sensor.a") -> list[HourlyExtreme]:
+        return [
+            HourlyExtreme(entity_id, hour * 3600.0, value, value, None)
+            for hour, value in enumerate(values)
+        ]
+
+    def test_a_long_impossible_stretch_is_found_at_its_start(self) -> None:
+        # Too long for the habit-based check: half the history is "usual".
+        rows = self._rows([50.0] * 30 + [140.0] * 30)
+        assert scan_hourly(rows) == []  # half the history is wrong
+
+        [problem] = scan_hourly(rows, {"sensor.a": SensorTraits("humidity", "%")})
+
+        assert problem.certain
+        assert problem.ts == 30 * 3600.0
+        assert problem.reason == "impossible humidity: too high, for 30 hours"
+
+    @pytest.mark.parametrize(
+        ("value", "device_class", "unit"),
+        [(65535.0, "power", "W"), (-127.0, "temperature", "°C"), (-999.0, None, None)],
+    )
+    def test_an_error_code_needs_no_history(
+        self, value: float, device_class: str | None, unit: str | None
+    ) -> None:
+        traits = {"sensor.a": SensorTraits(device_class, unit)}
+        [problem] = scan_hourly(self._rows([value]), traits)
+        assert problem.reason == f"error code {value:g}"
+
+    @pytest.mark.parametrize(
+        ("value", "device_class", "unit"),
+        [
+            (-40.0, "temperature", "°C"),
+            (900.0, "temperature", "°C"),
+            (100.0, "humidity", "%"),
+            (-127.0, "power", "W"),
+            (-500.0, "temperature", "unknown unit"),
+        ],
+    )
+    def test_a_possible_value_is_left_alone(
+        self, value: float, device_class: str, unit: str
+    ) -> None:
+        traits = {"sensor.a": SensorTraits(device_class, unit)}
+        assert scan_hourly(self._rows([value]), traits) == []
+
+    def test_certain_problems_rank_above_unusual_ones(self) -> None:
+        rows = self._rows([20.0 + i % 3 for i in range(40)] + [900.0]) + self._rows(
+            [-999.0], "sensor.b"
+        )
+        assert [p.entity_id for p in scan_hourly(rows)] == ["sensor.b", "sensor.a"]
+
+
+class TestScanStretches:
+    _rows = staticmethod(TestImpossibleValues._rows)
+
+    @staticmethod
+    def _usual(hours: int) -> list[float]:
+        return [20.0 + hour % 5 for hour in range(hours)]
+
+    def test_a_stretch_longer_than_two_percent_is_still_found(self) -> None:
+        values = self._usual(720)
+        values[300:330] = [60.0] * 30
+
+        [problem] = scan_hourly(self._rows(values))
+
+        assert problem.ts == 300 * 3600.0
+        assert problem.reason == "far above its usual range, for 30 hours"
+
+    def test_a_sensor_that_mostly_idles_is_not_judged_by_its_middle_half(self) -> None:
+        values = [2.0] * 700
+        values[::10] = [1500.0 + i for i in range(70)]
+        assert scan_hourly(self._rows(values)) == []
+
+    def test_separate_stretches_are_separate_problems_up_to_a_limit(self) -> None:
+        values = self._usual(400)
+        for start, value in ((50, 70.0), (120, 90.0), (200, 80.0), (300, 60.0)):
+            values[start] = value
+
+        found = scan_hourly(self._rows(values))
+
+        assert [p.value for p in found] == [90.0, 80.0, 70.0]
+
+    def test_an_impossible_value_does_not_hide_another_problem(self) -> None:
+        values = self._usual(200)
+        values[50] = -999.0
+        values[120] = 80.0
+        assert [p.value for p in scan_hourly(self._rows(values))] == [-999.0, 80.0]
+
+    def test_a_counter_spike_and_its_return_are_one_problem(self) -> None:
+        total, rows = 0.0, []
+        for hour in range(400):
+            total += 1.0 + hour % 3
+            spike = 5000.0 if hour == 250 else 0.0
+            rows.append(HourlyExtreme("sensor.a", hour * 3600.0, None, None, total + spike))
+        assert len(scan_hourly(rows)) == 1
+
+
+class TestCounterRoundingIsNotASuspect:
+    def test_a_rounding_sized_step_in_a_flat_stretch_is_left_alone(self) -> None:
+        values = [5.0] * 20 + [5.00002] + [5.0] * 20 + [5.4, 5.8, 6.2, 6.6]
+        readings = [Reading(value=v, ts=float(i * 10)) for i, v in enumerate(values)]
+
+        assert [c.ts for c in detect_counter_outliers(readings)] == []

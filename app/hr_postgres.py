@@ -76,26 +76,30 @@ from hr_db import (
 from hr_models import (
     BulkCorrectionResult,
     BulkPreview,
+    BulkRestoreResult,
     Correction,
     Entity,
     HealthReport,
+    HourlyExtreme,
     Quality,
+    SensorTraits,
     SensorType,
     StatePoint,
     StateSeries,
     StatisticsMetadata,
     StatisticsRow,
 )
-from hr_sql_utils import escape_like, to_float
+from hr_sql_utils import device_class_of, escape_like, source_of, statistics_value, to_float
 from hr_statistics import (
     HOURLY_SECONDS,
     SHORT_TERM_SECONDS,
     CounterBucket,
     MeasurementBucket,
     Reading,
+    affected_by,
     bucket_start,
-    cascade_sums,
     recompute_short_term,
+    shift_totals,
     summarise_hourly,
 )
 
@@ -743,20 +747,26 @@ class PostgresAdapter(DatabaseAdapter):
     # -- states ------------------------------------------------------------
 
     def fetch_states(
-        self, entity_id: str, start_ts: float, end_ts: float, limit: int = 20000
+        self,
+        entity_id: str,
+        start_ts: float,
+        end_ts: float,
+        limit: int = 20000,
+        newest: bool = False,
     ) -> StateSeries:
         with self._cursor() as cur:
+            order = "DESC" if newest else "ASC"
             cur.execute(
-                """
+                f"""
                 SELECT s.state_id, s.last_updated_ts AS ts, s.state
                   FROM states s
                   JOIN states_meta sm ON sm.metadata_id = s.metadata_id
                  WHERE sm.entity_id = %s
                    AND s.last_updated_ts >= %s
                    AND s.last_updated_ts < %s
-                 ORDER BY s.last_updated_ts
+                 ORDER BY s.last_updated_ts {order}
                  LIMIT %s
-                """,
+                """,  # nosec B608
                 # One more than asked for, purely to detect that the window
                 # held more rows than fit. The extra row is discarded below.
                 (entity_id, start_ts, end_ts, limit + 1),
@@ -787,8 +797,11 @@ class PostgresAdapter(DatabaseAdapter):
                 corrected = {}
 
         truncated = len(rows) > limit
+        kept = list(rows[:limit])
+        if newest:
+            kept.reverse()
         points: list[StatePoint] = []
-        for r in rows[:limit]:
+        for r in kept:
             mark = corrected.get(r["state_id"])
             points.append(
                 StatePoint(
@@ -855,9 +868,12 @@ class PostgresAdapter(DatabaseAdapter):
         # if it is left out.
         cur.execute(
             """
-            SELECT s.state, s.last_updated_ts
+            SELECT s.state, s.last_updated_ts, a.shared_attrs,
+                   stm.unit_of_measurement AS statistics_unit
               FROM states s
               JOIN states_meta sm ON sm.metadata_id = s.metadata_id
+              LEFT JOIN state_attributes a ON a.attributes_id = s.attributes_id
+              LEFT JOIN statistics_meta stm ON stm.statistic_id = sm.entity_id
              WHERE sm.entity_id = %s
                AND s.last_updated_ts < %s
                AND s.state NOT IN ('unknown', 'unavailable')
@@ -870,9 +886,12 @@ class PostgresAdapter(DatabaseAdapter):
 
         cur.execute(
             """
-            SELECT s.state, s.last_updated_ts
+            SELECT s.state, s.last_updated_ts, a.shared_attrs,
+                   stm.unit_of_measurement AS statistics_unit
               FROM states s
               JOIN states_meta sm ON sm.metadata_id = s.metadata_id
+              LEFT JOIN state_attributes a ON a.attributes_id = s.attributes_id
+              LEFT JOIN statistics_meta stm ON stm.statistic_id = sm.entity_id
              WHERE sm.entity_id = %s
                AND s.last_updated_ts >= %s
                AND s.last_updated_ts < %s
@@ -885,7 +904,7 @@ class PostgresAdapter(DatabaseAdapter):
 
         readings: list[Reading] = []
         for row in rows:
-            value = to_float(row["state"])
+            value = statistics_value(row)
             if value is None:
                 # Neither numeric nor one of the sentinels the query filters.
                 # The recorder ignores these too.
@@ -1137,6 +1156,22 @@ class PostgresAdapter(DatabaseAdapter):
         inside = [r for r in readings if r.ts >= start_ts]
         return inside[-1].value if inside else None
 
+    def _statistics_before(
+        self, cur: Any, metadata_id: int, ts: float, short_term: bool = False
+    ) -> StatisticsRow | None:
+        """The last total before `ts`, however far back a gap puts it."""
+        table = "statistics_short_term" if short_term else "statistics"
+        cur.execute(
+            f"SELECT start_ts FROM {table} WHERE metadata_id = %s AND start_ts < %s "  # nosec B608
+            "AND sum IS NOT NULL ORDER BY start_ts DESC LIMIT 1",
+            (metadata_id, ts),
+        )
+        found = cur.fetchone()
+        if found is None:
+            return None
+        start = float(found["start_ts"])
+        return self._statistics_with(cur, metadata_id, start, ts, short_term=short_term)[0]
+
     def _cascade_table(
         self,
         cur: Any,
@@ -1146,26 +1181,17 @@ class PostgresAdapter(DatabaseAdapter):
         width: float,
         table: str,
         total_increasing: bool,
+        dirty: frozenset[float] = frozenset(),
+        stored_anchor: float | None = None,
     ) -> tuple[dict[str, Any], int]:
-        """Rebuild one statistics table's running totals from `from_ts` onward.
+        """Correct one statistics table's running totals from `from_ts` on.
 
-        The bucket containing the correction has its meter reading recomputed
-        from raw states; every later bucket keeps its own reading and only has
-        its running total rebuilt. That is what makes the cascade tractable —
-        the later readings are still true, it is only the total carried through
-        them that is wrong.
+        The buckets containing corrections (`dirty`, or else the one at
+        `from_ts`) and the one after each have their increase worked out from
+        raw states; every later bucket keeps the increase it was stored with,
+        so an adjustment made to a total is not undone.
         """
         short_term = table == "statistics_short_term"
-
-        # Where the chain is picked up: the last bucket before the correction
-        # still holds a total nobody disputes.
-        previous = self._statistics_with(
-            cur, stats_metadata_id, from_ts - width, from_ts, short_term=short_term
-        )
-        previous_state = (
-            float(previous[-1].state) if previous and previous[-1].state is not None else None
-        )
-        previous_sum = float(previous[-1].sum) if previous and previous[-1].sum is not None else 0.0
 
         rows = self._statistics_with(
             cur, stats_metadata_id, from_ts, 2_000_000_000, short_term=short_term
@@ -1173,25 +1199,41 @@ class PostgresAdapter(DatabaseAdapter):
         if not rows:
             return {}, 0
 
-        corrected_reading = self._last_reading_in(cur, entity_id, from_ts, from_ts + width)
-        originals = {"state": rows[0].state, "sum": rows[0].sum}
-
-        buckets: list[CounterBucket] = []
-        for index, row in enumerate(rows):
-            state = row.state
-            if index == 0 and corrected_reading is not None:
-                # Only the corrected bucket's reading changes.
-                state = corrected_reading
-            buckets.append(
-                CounterBucket(
-                    start_ts=row.start_ts,
-                    state=None if state is None else float(state),
-                    sum=None,
-                )
+        # Where the chain is picked up: the last total before the correction,
+        # which nobody disputes. With no earlier 5-minute row (purged), the
+        # hour before the first one holds it.
+        previous = self._statistics_before(cur, stats_metadata_id, from_ts, short_term=short_term)
+        if previous is None and short_term:
+            previous = self._statistics_before(
+                cur, stats_metadata_id, bucket_start(rows[0].start_ts, HOURLY_SECONDS)
             )
+        originals = {"state": rows[0].state, "sum": rows[0].sum}
+        dirty = dirty or frozenset({from_ts})
 
-        rebuilt = cascade_sums(
-            buckets, previous_state, previous_sum, total_increasing=total_increasing
+        affected = affected_by(
+            [row.start_ts for row in rows], dirty, previous.start_ts if previous else None
+        )
+        states: list[float | None] = []
+        for row, recalculate in zip(rows, affected, strict=True):
+            state = row.state
+            if recalculate:
+                reading = self._last_reading_in(cur, entity_id, row.start_ts, row.start_ts + width)
+                if reading is not None:
+                    state = reading
+            states.append(None if state is None else float(state))
+
+        # The anchor's own total may have been rewritten just before this.
+        anchor = None
+        if previous is not None:
+            stored = previous.sum if stored_anchor is None else stored_anchor
+            anchor = CounterBucket(previous.start_ts, previous.state, stored)
+        rebuilt = shift_totals(
+            [CounterBucket(row.start_ts, row.state, row.sum) for row in rows],
+            states,
+            affected,
+            anchor,
+            previous.sum if previous else None,
+            total_increasing,
         )
 
         updates = [
@@ -1203,6 +1245,51 @@ class PostgresAdapter(DatabaseAdapter):
         )
         return originals, len(updates)
 
+    def _hourly_updates(
+        self,
+        cur: Any,
+        entity_id: str,
+        stats_metadata_id: int,
+        from_ts: float,
+        until_ts: float,
+        dirty_hours: frozenset[float],
+        total_increasing: bool,
+    ) -> list[tuple[Any, Any, int]]:
+        """(state, sum, id) for the hourly rows from `from_ts` to `until_ts`."""
+        rows = self._statistics_with(cur, stats_metadata_id, from_ts, until_ts)
+        short_term = self._statistics_with(
+            cur, stats_metadata_id, from_ts, until_ts, short_term=True
+        )
+        last_of_hour: dict[float, CounterBucket] = {}
+        for row in short_term:
+            hour = bucket_start(row.start_ts, HOURLY_SECONDS)
+            last_of_hour[hour] = CounterBucket(row.start_ts, row.state, row.sum)
+
+        previous = self._statistics_before(cur, stats_metadata_id, from_ts)
+        affected = affected_by(
+            [row.start_ts for row in rows], dirty_hours, previous.start_ts if previous else None
+        )
+        states: list[float | None] = []
+        for row, recalculate in zip(rows, affected, strict=True):
+            state = row.state
+            if recalculate and row.start_ts not in last_of_hour:
+                reading = self._last_reading_in(
+                    cur, entity_id, row.start_ts, row.start_ts + HOURLY_SECONDS
+                )
+                if reading is not None:
+                    state = reading
+            states.append(None if state is None else float(state))
+
+        rebuilt = shift_totals(
+            [CounterBucket(row.start_ts, row.state, row.sum) for row in rows],
+            states,
+            affected,
+            CounterBucket(previous.start_ts, previous.state, previous.sum) if previous else None,
+            total_increasing=total_increasing,
+            copied=last_of_hour,
+        )
+        return [(b.state, b.sum, row.id) for b, row in zip(rebuilt, rows, strict=True)]
+
     def _recompute_counter_statistics(
         self,
         cur: Any,
@@ -1210,6 +1297,7 @@ class PostgresAdapter(DatabaseAdapter):
         stats_metadata_id: int,
         state_ts: float,
         total_increasing: bool = True,
+        also: frozenset[float] = frozenset(),
     ) -> tuple[dict[str, Any], dict[str, Any], int, float | None]:
         """Correct a counter's statistics and every running total after it.
 
@@ -1228,6 +1316,35 @@ class PostgresAdapter(DatabaseAdapter):
         """
         short_start = bucket_start(state_ts, SHORT_TERM_SECONDS)
         hour_start = bucket_start(state_ts, HOURLY_SECONDS)
+        dirty = also | {short_start}
+        dirty_hours = frozenset(bucket_start(ts, HOURLY_SECONDS) for ts in dirty)
+
+        # Read before anything is rewritten: these go in the audit record.
+        hourly = self._statistics_with(cur, stats_metadata_id, hour_start, 2_000_000_000)
+
+        # A correction older than the 5-minute history: the hourly totals up
+        # to where that history starts come first, for it to continue from.
+        stored_anchor: float | None = None
+        if self._statistics_before(cur, stats_metadata_id, short_start, short_term=True) is None:
+            first = self._statistics_with(
+                cur, stats_metadata_id, short_start, 2_000_000_000, short_term=True
+            )
+            if first:
+                boundary = bucket_start(first[0].start_ts, HOURLY_SECONDS)
+                before = [r for r in hourly if r.start_ts < boundary]
+                stored_anchor = before[-1].sum if before else None
+                cur.executemany(
+                    "UPDATE statistics SET state = %s, sum = %s WHERE id = %s",
+                    self._hourly_updates(
+                        cur,
+                        entity_id,
+                        stats_metadata_id,
+                        hour_start,
+                        boundary,
+                        dirty_hours,
+                        total_increasing,
+                    ),
+                )
 
         originals_short, short_rows = self._cascade_table(
             cur,
@@ -1237,9 +1354,10 @@ class PostgresAdapter(DatabaseAdapter):
             SHORT_TERM_SECONDS,
             "statistics_short_term",
             total_increasing,
+            dirty,
+            stored_anchor,
         )
 
-        hourly = self._statistics_with(cur, stats_metadata_id, hour_start, 2_000_000_000)
         if not hourly:
             return originals_short, {}, short_rows, None
 
@@ -1249,48 +1367,15 @@ class PostgresAdapter(DatabaseAdapter):
         }
         original_final_sum = hourly[-1].sum
 
-        short_term = self._statistics_with(
-            cur, stats_metadata_id, hour_start, 2_000_000_000, short_term=True
+        updates = self._hourly_updates(
+            cur,
+            entity_id,
+            stats_metadata_id,
+            hour_start,
+            2_000_000_000,
+            dirty_hours,
+            total_increasing,
         )
-        last_of_hour: dict[float, StatisticsRow] = {}
-        for row in short_term:
-            last_of_hour[bucket_start(row.start_ts, HOURLY_SECONDS)] = row
-
-        updates: list[tuple[Any, Any, int]] = []
-        fallback: list[StatisticsRow] = []
-        for row in hourly:
-            source = last_of_hour.get(row.start_ts)
-            if source is not None:
-                updates.append((source.state, source.sum, row.id))
-            else:
-                # No 5-minute rows survive for this hour, so its own chain is
-                # all there is to work from.
-                fallback.append(row)
-
-        if fallback:
-            previous = self._statistics_with(
-                cur,
-                stats_metadata_id,
-                hour_start - HOURLY_SECONDS,
-                hour_start,
-            )
-            rebuilt = cascade_sums(
-                [
-                    CounterBucket(
-                        start_ts=r.start_ts,
-                        state=None if r.state is None else float(r.state),
-                        sum=None,
-                    )
-                    for r in fallback
-                ],
-                float(previous[-1].state) if previous and previous[-1].state is not None else None,
-                float(previous[-1].sum) if previous and previous[-1].sum is not None else 0.0,
-                total_increasing=total_increasing,
-            )
-            updates.extend(
-                (bucket.state, bucket.sum, row.id)
-                for bucket, row in zip(rebuilt, fallback, strict=True)
-            )
 
         cur.executemany("UPDATE statistics SET state = %s, sum = %s WHERE id = %s", updates)
 
@@ -1301,6 +1386,88 @@ class PostgresAdapter(DatabaseAdapter):
             delta = float(original_final_sum) - float(refreshed[-1].sum)
 
         return originals_short, originals_hourly, short_rows + len(updates), delta
+
+    def fetch_hourly_extremes(
+        self, since_ts: float, entity_id: str | None = None
+    ) -> list[HourlyExtreme]:
+        with self._cursor() as cur:
+            oldest_of = "" if entity_id is None else " WHERE sm.entity_id = %s"
+            cur.execute(
+                "SELECT sm.entity_id, (SELECT MIN(x.last_updated_ts) FROM states x "
+                "WHERE x.metadata_id = sm.metadata_id) AS oldest "
+                f"FROM states_meta sm{oldest_of}",  # nosec B608
+                () if entity_id is None else (entity_id,),
+            )
+            oldest = {
+                r["entity_id"]: float(r["oldest"])
+                for r in cur.fetchall()
+                if r["oldest"] is not None
+            }
+            if not oldest:
+                return []
+            since = max(since_ts, min(oldest.values()) - 3600)
+            only = "" if entity_id is None else " AND stm.statistic_id = %s"
+            cur.execute(
+                f"""
+                SELECT stm.statistic_id, s.start_ts, s.min, s.max, s.sum
+                  FROM statistics s
+                  JOIN statistics_meta stm ON stm.id = s.metadata_id
+                 WHERE stm.source = 'recorder' AND s.start_ts >= %s{only}
+                 ORDER BY stm.statistic_id, s.start_ts
+                """,  # nosec B608
+                (since,) if entity_id is None else (since, entity_id),
+            )
+            return [
+                HourlyExtreme(
+                    entity_id=r["statistic_id"],
+                    start_ts=float(r["start_ts"]),
+                    min=r["min"],
+                    max=r["max"],
+                    sum=r["sum"],
+                )
+                for r in cur.fetchall()
+                if r["statistic_id"] in oldest
+                and float(r["start_ts"]) > oldest[r["statistic_id"]] - 3600
+            ]
+
+    def fetch_sensor_traits(self, entity_id: str | None = None) -> dict[str, SensorTraits]:
+        only = "" if entity_id is None else " AND stm.statistic_id = %s"
+        with self._cursor() as cur:
+            # The latest state of each sensor first, then their attributes by
+            # id: asking for both in one join let MariaDB repeat the lookup
+            # for far more rows than there are sensors.
+            cur.execute(
+                f"""
+                SELECT stm.statistic_id, stm.unit_of_measurement AS unit,
+                       (SELECT x.state_id FROM states x
+                         WHERE x.metadata_id = sm.metadata_id
+                         ORDER BY x.last_updated_ts DESC LIMIT 1) AS state_id
+                  FROM statistics_meta stm
+                  JOIN states_meta sm ON sm.entity_id = stm.statistic_id
+                 WHERE stm.source = 'recorder'{only}
+                """,  # nosec B608
+                () if entity_id is None else (entity_id,),
+            )
+            sensors = cur.fetchall()
+            ids = [r["state_id"] for r in sensors if r["state_id"] is not None]
+            attributes: dict[int, str | None] = {}
+            if ids:
+                marks = ",".join(["%s"] * len(ids))
+                cur.execute(
+                    "SELECT s.state_id, sa.shared_attrs FROM states s "
+                    "JOIN state_attributes sa ON sa.attributes_id = s.attributes_id "
+                    f"WHERE s.state_id IN ({marks})",  # nosec B608
+                    ids,
+                )
+                attributes = {r["state_id"]: r["shared_attrs"] for r in cur.fetchall()}
+        return {
+            r["statistic_id"]: SensorTraits(
+                device_class_of(attributes.get(r["state_id"])),
+                r["unit"],
+                source_of(attributes.get(r["state_id"])),
+            )
+            for r in sensors
+        }
 
     def counter_cascade_scope(self, entity_id: str, state_ts: float) -> dict[str, int]:
         """How many statistics rows a counter correction here would rewrite.
@@ -1341,6 +1508,7 @@ class PostgresAdapter(DatabaseAdapter):
         quality: Quality,
         note: str | None,
         created_by: str,
+        cascade_counter: bool = True,
     ) -> int:
         """Correct one row on an already-open transaction. Returns the audit id.
 
@@ -1413,7 +1581,8 @@ class PostgresAdapter(DatabaseAdapter):
         if cur.rowcount != 1:
             raise NotFound(f"States row {state_id} disappeared mid-transaction")
 
-        if stats_metadata is not None:
+        deferred = sensor_type is SensorType.COUNTER and not cascade_counter
+        if stats_metadata is not None and not deferred:
             # Only now, with the corrected value committed to this
             # transaction, can the buckets be rebuilt from it.
             cascade_delta: float | None = None
@@ -1533,78 +1702,139 @@ class PostgresAdapter(DatabaseAdapter):
 
     def restore_correction(self, correction_id: int, restored_by: str) -> Correction:
         with self._transaction() as cur:
-            cur.execute(
-                "SELECT id, entity_id, state_id, state_ts, orig_state_value, "
-                "corrected_value, restored_at, stats_corrected, "
-                "orig_sst_mean, orig_sst_min, orig_sst_max, "
-                "orig_stat_mean, orig_stat_min, orig_stat_max "
-                "FROM state_corrections WHERE id = %s FOR UPDATE",
-                (correction_id,),
-            )
-            correction = cur.fetchone()
-            if not correction:
-                raise NotFound(f"No correction with id {correction_id}")
-            if correction["restored_at"] is not None:
-                raise ConcurrentModification("This correction has already been restored.")
-            if correction["state_id"] is None:
-                raise NotFound(
-                    "This correction has no states row recorded and cannot be "
-                    "restored automatically."
-                )
-
-            cur.execute(
-                "SELECT state FROM states WHERE state_id = %s FOR UPDATE",
-                (correction["state_id"],),
-            )
-            current = cur.fetchone()
-            if not current:
-                raise NotFound(
-                    "The corrected states row no longer exists — it was most likely "
-                    "purged by the recorder."
-                )
-            if current["state"] != correction["corrected_value"]:
-                # Someone else changed this row, or a backup was restored over
-                # it. Refuse rather than overwrite a value we did not write.
-                raise ConcurrentModification(
-                    f"This row now holds '{current['state']}', not the corrected value "
-                    f"'{correction['corrected_value']}'. It was changed outside this "
-                    "add-on, so it will not be overwritten."
-                )
-
-            cur.execute(
-                "UPDATE states SET state = %s WHERE state_id = %s",
-                (correction["orig_state_value"], correction["state_id"]),
-            )
-
-            if correction["stats_corrected"]:
-                metadata = self.get_statistics_metadata(correction["entity_id"])
-                if metadata is not None and metadata.has_sum:
-                    # A counter cannot be restored from stored values: the
-                    # correction rewrote every later running total, and there
-                    # could be thousands of them. The chain is rebuilt instead,
-                    # now that the state is back to its original — the same
-                    # computation that produced those totals, run over the
-                    # original data, reproduces them.
-                    self._recompute_counter_statistics(
-                        cur,
-                        correction["entity_id"],
-                        metadata.id,
-                        float(correction["state_ts"]),
-                    )
-                else:
-                    # A measurement correction touches two rows, so their
-                    # previous values were recorded and are put back verbatim.
-                    # Recomputing would derive whatever the data now implies,
-                    # which is not necessarily what Home Assistant had written.
-                    self._restore_statistics(cur, correction)
-
-            cur.execute(
-                "UPDATE state_corrections SET restored_at = (NOW() AT TIME ZONE 'utc'), "
-                "restored_by = %s WHERE id = %s",
-                (restored_by, correction_id),
-            )
-
+            counters: dict[str, tuple[int, list[float]]] = {}
+            self._restore_row(cur, correction_id, restored_by, counters)
+            self._rebuild_restored_counters(cur, counters)
         return self.get_correction(correction_id)
+
+    def restore_corrections(self, correction_ids: list[int], restored_by: str) -> BulkRestoreResult:
+        counters: dict[str, tuple[int, list[float]]] = {}
+        entities: set[str] = set()
+        skipped: list[str] = []
+        restored = 0
+        with self._transaction() as cur:
+            # Newest first: a measurement correction stored the statistics as
+            # it found them, so they are unwound in the reverse order.
+            for correction_id in sorted(set(correction_ids), reverse=True):
+                try:
+                    entities.add(self._restore_row(cur, correction_id, restored_by, counters))
+                    restored += 1
+                except (NotFound, ConcurrentModification) as exc:
+                    # Raised before anything is written for this one.
+                    skipped.append(str(exc))
+            self._rebuild_restored_counters(cur, counters)
+        return BulkRestoreResult(restored, sorted(entities), skipped)
+
+    def _rebuild_restored_counters(
+        self, cur: Any, counters: dict[str, tuple[int, list[float]]]
+    ) -> None:
+        """One cascade per counter, from its earliest restored reading."""
+        for entity_id, (metadata_id, times) in counters.items():
+            self._recompute_counter_statistics(
+                cur,
+                entity_id,
+                metadata_id,
+                min(times),
+                also=frozenset(bucket_start(ts, SHORT_TERM_SECONDS) for ts in times),
+            )
+
+    def _restore_row(
+        self,
+        cur: Any,
+        correction_id: int,
+        restored_by: str,
+        counters: dict[str, tuple[int, list[float]]],
+    ) -> str:
+        """Restore one correction; returns its entity. Counter totals are left
+        for the caller to rebuild."""
+        cur.execute(
+            "SELECT id, entity_id, state_id, state_ts, orig_state_value, "
+            "corrected_value, restored_at, stats_corrected, "
+            "orig_sst_mean, orig_sst_min, orig_sst_max, "
+            "orig_stat_mean, orig_stat_min, orig_stat_max "
+            "FROM state_corrections WHERE id = %s FOR UPDATE",
+            (correction_id,),
+        )
+        correction = cur.fetchone()
+        if not correction:
+            raise NotFound(f"No correction with id {correction_id}")
+        if correction["restored_at"] is not None:
+            raise ConcurrentModification("This correction has already been restored.")
+        if correction["state_id"] is None:
+            raise NotFound(
+                "This correction has no states row recorded and cannot be restored automatically."
+            )
+
+        cur.execute(
+            "SELECT state FROM states WHERE state_id = %s FOR UPDATE",
+            (correction["state_id"],),
+        )
+        current = cur.fetchone()
+        if not current:
+            raise NotFound(
+                "The corrected states row no longer exists — it was most likely "
+                "purged by the recorder."
+            )
+        if current["state"] != correction["corrected_value"]:
+            # Someone else changed this row, or a backup was restored over
+            # it. Refuse rather than overwrite a value we did not write.
+            raise ConcurrentModification(
+                f"This row now holds '{current['state']}', not the corrected value "
+                f"'{correction['corrected_value']}'. It was changed outside this "
+                "add-on, so it will not be overwritten."
+            )
+
+        cur.execute(
+            "UPDATE states SET state = %s WHERE state_id = %s",
+            (correction["orig_state_value"], correction["state_id"]),
+        )
+
+        if correction["stats_corrected"]:
+            metadata = self.get_statistics_metadata(correction["entity_id"])
+            if metadata is not None and metadata.has_sum:
+                # A counter cannot be restored from stored values: the
+                # correction rewrote every later running total. The chain
+                # is rebuilt instead, once all the states it is computed
+                # from are back (_rebuild_restored_counters).
+                _, times = counters.setdefault(correction["entity_id"], (metadata.id, []))
+                times.append(float(correction["state_ts"]))
+            elif metadata is not None:
+                self._restore_measurement(cur, correction, metadata.id)
+
+        cur.execute(
+            "UPDATE state_corrections SET restored_at = (NOW() AT TIME ZONE 'utc'), "
+            "restored_by = %s WHERE id = %s",
+            (restored_by, correction_id),
+        )
+        return str(correction["entity_id"])
+
+    def _restore_measurement(self, cur: Any, correction: Any, stats_metadata_id: int) -> None:
+        """Put a measurement's statistics back after its state has been restored.
+
+        A correction rebuilds its own 5-minute bucket and the next one, so both
+        are rebuilt from the states. Where no other correction has ever reached
+        this hour, the values recorded at correction time then go back verbatim.
+        Where one has, those values include its effect or lack it, and only the
+        states say what is right.
+        """
+        state_ts = float(correction["state_ts"])
+        hour = bucket_start(state_ts, HOURLY_SECONDS)
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM state_corrections "
+            "WHERE entity_id = %s AND id <> %s AND state_ts >= %s AND state_ts < %s",
+            (
+                correction["entity_id"],
+                correction["id"],
+                hour - SHORT_TERM_SECONDS,
+                hour + HOURLY_SECONDS,
+            ),
+        )
+        alone = cur.fetchone()["n"] == 0
+        self._recompute_measurement_statistics(
+            cur, correction["entity_id"], stats_metadata_id, state_ts
+        )
+        if alone:
+            self._restore_statistics(cur, correction)
 
     def find_orphaned_corrections(self) -> list[Correction]:
         # LEFT JOIN so a states row purged by the recorder (not merely
@@ -1770,6 +2000,63 @@ class PostgresAdapter(DatabaseAdapter):
             can_interpolate=before is not None and after is not None,
         )
 
+    def _cascade_bulk(
+        self,
+        cur: Any,
+        entity_id: str,
+        stats_metadata_id: int,
+        corrections: list[tuple[int, float]],
+    ) -> None:
+        """One counter cascade covering every correction of a bulk edit.
+
+        `corrections` holds (audit id, reading time), oldest first. Each audit
+        row gets the statistics as they stood before the edit; the size of the
+        cascade is recorded once, on the first.
+        """
+        first_ts, last_ts = corrections[0][1], corrections[-1][1]
+
+        def before(width: float, short_term: bool) -> dict[float, StatisticsRow]:
+            rows = self._statistics_with(
+                cur,
+                stats_metadata_id,
+                bucket_start(first_ts, width),
+                bucket_start(last_ts, width) + width,
+                short_term=short_term,
+            )
+            return {row.start_ts: row for row in rows}
+
+        short_term = before(SHORT_TERM_SECONDS, True)
+        hourly = before(HOURLY_SECONDS, False)
+        _, _, cascade_rows, delta = self._recompute_counter_statistics(
+            cur,
+            entity_id,
+            stats_metadata_id,
+            first_ts,
+            also=frozenset(bucket_start(ts, SHORT_TERM_SECONDS) for _, ts in corrections),
+        )
+
+        audit: list[tuple[Any, ...]] = []
+        for index, (correction_id, ts) in enumerate(corrections):
+            short = short_term.get(bucket_start(ts, SHORT_TERM_SECONDS))
+            hour = hourly.get(bucket_start(ts, HOURLY_SECONDS))
+            audit.append(
+                (
+                    short.state if short else None,
+                    short.sum if short else None,
+                    hour.state if hour else None,
+                    hour.sum if hour else None,
+                    delta if index == 0 else None,
+                    cascade_rows if index == 0 else None,
+                    correction_id,
+                )
+            )
+        cur.executemany(
+            "UPDATE state_corrections SET orig_sst_state = %s, orig_sst_sum = %s, "
+            "orig_stat_state = %s, orig_stat_sum = %s, sum_delta_applied = %s, "
+            "cascade_rows_updated = %s, stats_corrected = TRUE WHERE id = %s",
+            audit,
+        )
+
     def apply_bulk_correction(
         self,
         *,
@@ -1840,7 +2127,18 @@ class PostgresAdapter(DatabaseAdapter):
                         quality=quality,
                         note=note,
                         created_by=created_by,
+                        # A counter's totals are rebuilt once, below: doing it
+                        # per row rewrites every later row that many times.
+                        cascade_counter=False,
                     )
+                )
+
+            if targets and stats_metadata is not None and sensor_type is SensorType.COUNTER:
+                self._cascade_bulk(
+                    cur,
+                    entity_id,
+                    stats_metadata.id,
+                    [(cid, float(r["ts"])) for cid, r in zip(correction_ids, targets, strict=True)],
                 )
 
         return BulkCorrectionResult(
