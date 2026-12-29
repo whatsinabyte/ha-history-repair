@@ -1,0 +1,13 @@
+# What dev/build_schema.py needs to emit Home Assistant's own recorder schema.
+# Development and CI only, never installed in the Docker image, and kept apart from
+# requirements-dev.txt because Home Assistant needs a newer Python (3.13) than the
+# oldest one this project supports (3.12), so it lives in its own virtual environment:
+#
+#   uv venv --python 3.13 .venv-ha-schema
+#   VIRTUAL_ENV=.venv-ha-schema uv pip install -r requirements-ha-schema.txt
+#
+# Pinned, so the schema the database tests run against changes only when Dependabot
+# proposes a newer Home Assistant and the tests have passed against it.
+homeassistant==2026.2.3
+PyMySQL>=1.2.4
+psycopg[binary]>=3.3.10

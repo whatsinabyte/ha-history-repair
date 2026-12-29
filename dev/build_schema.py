@@ -107,7 +107,7 @@ def main() -> int:
             "homeassistant is not importable. Run this with .venv-ha-schema/bin/python,\n"
             "or create that venv first:\n"
             "  uv venv --python 3.13 .venv-ha-schema\n"
-            "  VIRTUAL_ENV=.venv-ha-schema uv pip install homeassistant",
+            "  VIRTUAL_ENV=.venv-ha-schema uv pip install -r requirements-ha-schema.txt",
             file=sys.stderr,
         )
         return 1

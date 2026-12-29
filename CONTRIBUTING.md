@@ -69,6 +69,9 @@ analysis on each commit, and CI runs `.pre-commit-config.yaml` too.
 
 ## The development database
 
+CI runs the whole suite against real MariaDB, PostgreSQL, SQLite and MQTT servers in the
+"database integration" job; the steps below are how to do the same by hand.
+
 The integration tests and the local UI run against a disposable MariaDB with a
 genuine Home Assistant recorder schema. **Never point either at a live
 recorder database.**
@@ -83,7 +86,7 @@ One-time setup:
 ```bash
 brew install mariadb
 uv venv --python 3.13 .venv-ha-schema
-VIRTUAL_ENV=.venv-ha-schema uv pip install homeassistant pymysql
+VIRTUAL_ENV=.venv-ha-schema uv pip install -r requirements-ha-schema.txt
 ```
 
 Then, each time you want a fresh database:

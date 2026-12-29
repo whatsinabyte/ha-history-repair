@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- CI runs the whole suite against real MariaDB, PostgreSQL, SQLite and MQTT servers, with
+  Home Assistant's own recorder schema, which brings the measured coverage from 52% to
+  94%. The database tests were skipped in CI before.
 - The tests run on Python 3.14 as well as 3.12, and CI checks that the add-on image
   runs a version the tests cover. CI actions are pinned to commits, jobs declare
   their permissions, and a coverage floor is enforced.
