@@ -7,4 +7,4 @@ paho-mqtt>=2.2.0
 # their wheels are manylinux and this image is Alpine (musl), so the only
 # combination that installs without a compiler is plain psycopg against
 # the libpq the Dockerfile apk-installs.
-psycopg>=3.3.10
+psycopg>=3.3.11
