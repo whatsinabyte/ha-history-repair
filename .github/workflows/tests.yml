@@ -103,6 +103,110 @@ jobs:
       - name: Run test suite
         run: pytest -n auto --dist=loadscope --cov=app --cov-report=term-missing --cov-fail-under=50
 
+  database:
+    # The SQLite, MariaDB and PostgreSQL suites and the MQTT broker tests are skipped
+    # without a database, so the pytest job above never runs them. This one runs the
+    # whole suite against real servers, each carrying Home Assistant's own recorder
+    # schema, which is where the SQL that writes to a user's recorder is checked.
+    name: database integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: root
+          MARIADB_DATABASE: ha_test
+          MARIADB_USER: hatest
+          MARIADB_PASSWORD: hatest
+        ports:
+          - 3399:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: hatest
+          POSTGRES_PASSWORD: hatest
+          POSTGRES_DB: ha_test
+        ports:
+          - 5442:5432
+        options: >-
+          --health-cmd "pg_isready -U hatest"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      HR_TEST_DSN: mysql://hatest:hatest@127.0.0.1:3399/ha_test
+      HR_PG_TEST_DSN: postgresql://hatest:hatest@127.0.0.1:5442/ha_test
+      HR_SQLITE_TEST_DB: ${{ github.workspace }}/.devdb/sqlite/ha_test.db
+      HR_MQTT_TEST_HOST: 127.0.0.1
+      HR_MQTT_TEST_PORT: "1893"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # 3.12 runs the tests, as in the pytest job; 3.13 is what Home Assistant's
+      # package needs to emit the schema.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: |
+            3.12
+            3.13
+          cache: "pip"
+          cache-dependency-path: |
+            requirements-dev.txt
+            requirements-ha-schema.txt
+
+      - name: Install the test environment (.venv-check)
+        run: |
+          python3.12 -m venv .venv-check
+          .venv-check/bin/pip install --upgrade pip
+          .venv-check/bin/pip install -r requirements-dev.txt
+
+      - name: Install the schema environment (.venv-ha-schema)
+        run: |
+          python3.13 -m venv .venv-ha-schema
+          .venv-ha-schema/bin/pip install --upgrade pip
+          .venv-ha-schema/bin/pip install -r requirements-ha-schema.txt
+
+      - name: Install Playwright browsers
+        run: .venv-check/bin/playwright install --with-deps chromium webkit
+
+      - name: Start the MQTT broker
+        run: |
+          docker run -d --name hr-mosquitto -p 127.0.0.1:1893:1893 \
+            -v "${PWD}/dev/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro" \
+            eclipse-mosquitto:2
+
+      - name: Let the test user create the per-worker databases
+        # The suite clones the seeded database once per xdist worker, and the
+        # schema carries triggers, which MariaDB only allows without binary
+        # logging privileges when this is set.
+        run: |
+          .venv-check/bin/python - <<'PY'
+          import pymysql
+          conn = pymysql.connect(host="127.0.0.1", port=3399, user="root", password="root")
+          with conn.cursor() as cur:
+              cur.execute("GRANT ALL ON *.* TO 'hatest'@'%'")
+              cur.execute("SET GLOBAL log_bin_trust_function_creators=1")
+              cur.execute("FLUSH PRIVILEGES")
+          conn.commit()
+          PY
+
+      - name: Build and seed the recorder databases
+        run: |
+          mkdir -p .devdb/sqlite
+          .venv-ha-schema/bin/python dev/build_schema.py --dsn mysql+pymysql://hatest:hatest@127.0.0.1:3399/ha_test
+          .venv-check/bin/python dev/seed_recorder.py
+          .venv-ha-schema/bin/python dev/build_schema.py --dsn sqlite:///.devdb/sqlite/ha_test.db
+          .venv-check/bin/python dev/seed_recorder.py --sqlite-path .devdb/sqlite/ha_test.db
+          .venv-ha-schema/bin/python dev/build_schema.py --dsn postgresql+psycopg://hatest:hatest@127.0.0.1:5442/ha_test
+          .venv-check/bin/python dev/seed_recorder.py --postgres-dsn postgresql://hatest:hatest@127.0.0.1:5442/ha_test
+
+      - name: Run the whole suite against the databases
+        # With every backend present the suite reaches about 94% (the pytest job,
+        # which skips the database tests, about 52%). The floor sits just under.
+        run: .venv-check/bin/python -m pytest -n auto --dist=loadscope --cov=app --cov-report=term-missing --cov-fail-under=92
+
   docker:
     name: App image builds
     runs-on: ubuntu-latest
