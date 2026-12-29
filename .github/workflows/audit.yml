@@ -1,0 +1,28 @@
+name: Dependency audit
+
+# Known vulnerabilities in the dependencies the add-on image installs. Run on a
+# schedule and by hand, not on pull requests: a new advisory appears whatever a
+# pull request changes, and must not block an unrelated one.
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.14"
+
+      - name: Python dependencies (what the add-on image installs)
+        run: |
+          python -m pip install --upgrade pip pip-audit
+          pip-audit -r app/requirements.txt

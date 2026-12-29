@@ -1,0 +1,39 @@
+name: Release
+
+# Pushing a tag such as v0.2.1 publishes the GitHub release, with the notes taken
+# from that version's section of CHANGELOG.md. dev/release_notes.py refuses a tag
+# that does not match config.yaml's version or has no changelog section, so a
+# release cannot go out with the version in one place and the notes in another.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.14"
+
+      - name: Write the release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: python dev/release_notes.py "${TAG}" > "${RUNNER_TEMP}/notes.md"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; nothing to do."
+          else
+            gh release create "${TAG}" --verify-tag --title "${TAG}" --notes-file "${RUNNER_TEMP}/notes.md"
+          fi

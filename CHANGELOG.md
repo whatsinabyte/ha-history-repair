@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The tests run on Python 3.14 as well as 3.12, and CI checks that the add-on image
+  runs a version the tests cover. CI actions are pinned to commits, jobs declare
+  their permissions, and a coverage floor is enforced.
+- A weekly dependency audit, and a release workflow that publishes the GitHub
+  release from the changelog and refuses a tag that does not match `config.yaml`.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

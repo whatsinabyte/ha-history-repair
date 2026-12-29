@@ -19,10 +19,6 @@ bandit>=1.9.4
 # Install its browser with: .venv-check/bin/playwright install chromium
 pytest-playwright>=0.10.0
 
-# WebSocket client for the Home Assistant development instance and, in
-# Phase 2, the recorder/import_statistics command itself.
-websocket-client>=1.9.2
-
 # The integration suite talks to a real PostgreSQL (dev/postgres.sh).
 # [binary] here but not in app/requirements.txt: development is on glibc
 # macOS/Linux where the wheel installs cleanly, while the Alpine image
