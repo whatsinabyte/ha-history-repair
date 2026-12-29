@@ -1,0 +1,52 @@
+# Catches lint, type and shell problems before a commit instead of in CI. Install
+# once per clone with `make setup`, or by hand:
+#
+#   .venv-check/bin/pip install pre-commit
+#   .venv-check/bin/pre-commit install
+#
+# mypy, vulture and bandit are "local" hooks that run from .venv-check: mypy needs
+# the project's real packages to resolve imports, which pre-commit's own isolated
+# environments do not have. The ruff hooks are pinned to the same version as
+# requirements-dev.txt; Dependabot's pre-commit updates keep the two together, and
+# the CI job that runs this file notices if they drift.
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.8
+    hooks:
+      - id: ruff-check
+        args: [--fix]
+        files: ^(app|tests)/
+      - id: ruff-format
+        files: ^(app|tests)/
+
+  - repo: local
+    hooks:
+      - id: mypy
+        name: mypy (app/)
+        entry: .venv-check/bin/python -m mypy app/
+        language: system
+        pass_filenames: false
+        files: ^app/.*\.py$
+
+      - id: vulture
+        name: vulture (app/)
+        entry: .venv-check/bin/python -m vulture app/ --min-confidence 80
+        language: system
+        pass_filenames: false
+        files: ^app/.*\.py$
+
+      - id: bandit
+        name: bandit (app/)
+        entry: .venv-check/bin/python -m bandit -q -r app/
+        language: system
+        pass_filenames: false
+        files: ^app/.*\.py$
+
+      - id: shellcheck
+        name: shellcheck
+        # The system shellcheck. Every script is checked whenever one changes,
+        # which is cheap, so pre-commit is not left to pass only the changed ones.
+        entry: shellcheck run.sh run-mutmut.sh dev/setup.sh dev/mariadb.sh dev/postgres.sh dev/mosquitto.sh dev/run_local.sh dev/docker_check.sh dev/ha_core.sh
+        language: system
+        pass_filenames: false
+        files: \.sh$

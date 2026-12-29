@@ -368,7 +368,7 @@ def backfill_from_statistics(
     A requested graph range can reach further back than raw `states` survive
     — the recorder purges them (10 days by default); long-term statistics
     never are, the same distinction Home Assistant's own history graph
-    already makes (see long-term-statistics-graph-design.md). Only
+    already makes (see docs/long-term-statistics-graph-design.md). Only
     statistics rows strictly before the earliest raw point are used, so the
     raw and aggregated segments never overlap: a period where both exist is
     always shown as the exact reading, never the average standing in for it.

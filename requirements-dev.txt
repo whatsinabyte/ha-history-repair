@@ -9,6 +9,7 @@ ruff>=0.17.8
 mypy>=2.5.0
 vulture>=2.16
 bandit>=1.9.4
+pre-commit>=4.7.0
 
 # Integration tests against a real MariaDB are driven by the HR_TEST_DSN
 # environment variable rather than by a container library: no extra dependency

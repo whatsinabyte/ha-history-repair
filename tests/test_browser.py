@@ -896,7 +896,7 @@ class TestGraphPage:
         self, page: Any, adapter: FakeAdapter
     ) -> None:
         # A range reaching further back than raw states survive backfills
-        # from long-term statistics — see long-term-statistics-graph-design.md.
+        # from long-term statistics — see docs/long-term-statistics-graph-design.md.
         # The web-layer merge itself is covered by test_web.py's
         # TestStatesApiBackfill; this confirms the frontend actually renders
         # the result distinctly, explains it, and refuses to open the

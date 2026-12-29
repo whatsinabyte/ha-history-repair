@@ -30,12 +30,25 @@ config.yaml           ← app manifest
 Dockerfile / run.sh / apparmor.txt
 repository.json       ← HA app store manifest
 ruff.toml / mypy.ini / pytest.ini
+Makefile / .pre-commit-config.yaml / .editorconfig
+docs/                 ← design notes
+dev/                  ← setup.sh, local databases, schema and seed scripts
 ```
 
 `pytest.ini` sets `pythonpath = app tests`, so both production modules and
 `hr_fakes` are imported by bare name, without a package prefix.
 
 ## Development environment
+
+```bash
+./dev/setup.sh            # or: make setup
+```
+
+This creates `.venv-check`, installs `requirements-dev.txt`, installs the
+pre-commit hook and Playwright's browsers, and reports which optional tools
+(shellcheck, gh, docker, uv) are missing. It installs no system packages. Run it
+with `--check` to see what is missing without changing anything. By hand, the
+same is:
 
 ```bash
 python3.12 -m venv .venv-check
@@ -45,7 +58,10 @@ python3.12 -m venv .venv-check
 `requirements-dev.txt` is a superset of `app/requirements.txt` and
 `requirements-test.txt`, and adds the static analysis tools.
 
-Verify:
+Verify with `make doctor` (or `./dev/setup.sh --doctor`), which runs ruff, mypy,
+vulture, bandit, shellcheck and the test suite and reports each. `make help` lists
+the other shortcuts. The hook installed by setup runs the same lint and static
+analysis on each commit, and CI runs `.pre-commit-config.yaml` too.
 
 ```bash
 .venv-check/bin/python -m pytest -q

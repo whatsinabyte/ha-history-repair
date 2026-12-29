@@ -12,6 +12,8 @@ A clear description of the change and why it is needed. Reference any related is
 
 ## Checklist
 
+`make doctor` runs every command below in one go.
+
 - [ ] Tests pass — `pytest -q` (unit) and, if this touches a database adapter, the relevant integration suite — see [CONTRIBUTING.md](CONTRIBUTING.md)
 - [ ] Ruff check clean — `ruff check app/ tests/`
 - [ ] Ruff format clean — `ruff format --check app/ tests/`

@@ -15,6 +15,39 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  pre-commit:
+    # Runs .pre-commit-config.yaml itself, not just the tools it wraps: the pytest
+    # job already enforces those, so this one exists to notice the config rotting
+    # or its pinned ruff drifting from requirements-dev.txt.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      # The local hooks call .venv-check/bin/python, as every documented command does.
+      - name: Create .venv-check and install the dependencies
+        run: |
+          python -m venv .venv-check
+          .venv-check/bin/pip install --upgrade pip
+          .venv-check/bin/pip install -r requirements-dev.txt
+
+      - name: Run pre-commit
+        run: .venv-check/bin/pre-commit run --all-files --show-diff-on-failure
+
+      - name: Shell scripts parse
+        run: |
+          for f in run.sh run-mutmut.sh dev/*.sh; do
+            bash -n "$f"
+          done
+
+      - name: dev/setup.sh --check runs to completion
+        run: ./dev/setup.sh --check
+
   pytest:
     name: pytest (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
