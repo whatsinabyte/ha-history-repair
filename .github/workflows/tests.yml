@@ -6,15 +6,32 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+# A newer push to the same pull request makes the older run pointless.
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   pytest:
+    name: pytest (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.12 is the oldest version CONTRIBUTING.md supports. 3.14 is what the
+        # add-on image actually runs (Alpine's python3, see the docker job
+        # below, which fails when the image moves to another version).
+        python-version: ["3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: "pip"
 
       - name: Install dependencies
@@ -29,47 +46,66 @@ jobs:
       - name: Install Playwright browsers
         run: playwright install --with-deps chromium webkit
 
+      # Static analysis does not depend on the interpreter, so it runs once.
       - name: Ruff check
+        if: matrix.python-version == '3.12'
         run: ruff check app/ tests/
 
       - name: Ruff format check
+        if: matrix.python-version == '3.12'
         run: ruff format --check app/ tests/
 
       - name: Mypy
+        if: matrix.python-version == '3.12'
         run: mypy app/
 
       - name: Vulture
+        if: matrix.python-version == '3.12'
         run: vulture app/ --min-confidence 80
 
       - name: Bandit
+        if: matrix.python-version == '3.12'
         run: bandit -r app/
 
       - name: Run test suite
-        run: pytest -n auto --dist=loadscope --cov=app --cov-report=term-missing
+        run: pytest -n auto --dist=loadscope --cov=app --cov-report=term-missing --cov-fail-under=50
 
   docker:
     name: App image builds
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # The app is installed by Supervisor building this Dockerfile on the
       # user's own device, so a build failure is a failure to install. Both
       # architectures in config.yaml are built: amd64 natively, and aarch64
       # under emulation for the ARM boards most Home Assistant installs run on.
-      - uses: docker/setup-qemu-action@v4
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+      - uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4
 
       - name: Build amd64
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           platforms: linux/amd64
           build-args: BUILD_ARCH=amd64
-          push: false
+          load: true
+          tags: history-repair:ci
+
+      - name: The image runs the Python version the tests cover
+        # The pytest job tests 3.12 and 3.14. When the base image moves to
+        # another Python, this fails, which is the reminder to change the matrix.
+        run: |
+          actual=$(docker run --rm --entrypoint python3 history-repair:ci -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+          echo "The image runs Python ${actual}"
+          if [ "${actual}" != "3.14" ]; then
+            echo "::error::The image runs Python ${actual}, but the test matrix covers 3.12 and 3.14. Update the matrix in this workflow."
+            exit 1
+          fi
 
       - name: Build aarch64
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           platforms: linux/arm64

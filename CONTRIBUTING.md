@@ -10,7 +10,7 @@ the module purity rules.
 
 ## Prerequisites
 
-- Python 3.12 or later
+- Python 3.12 or later (CI tests 3.12 and 3.14, the version the add-on image runs)
 - For running tests: nothing else. The unit suite has no database dependency.
 - For the MariaDB/PostgreSQL/MQTT integration suites: Docker or Colima, and
   (for MariaDB) Homebrew — see "The development database" below.
@@ -307,3 +307,19 @@ is clearer.
 
 For anything that changes the correction transaction, the audit schema, or the
 set of sensor types that can be corrected, open a discussion first.
+
+## Releasing
+
+The version is kept in one place, the `version:` line of `config.yaml`; the app
+reads it from there.
+
+1. In one pull request, set `version:` in `config.yaml`, rename `[Unreleased]` in
+   `CHANGELOG.md` to the new version and date, and leave a fresh empty
+   `[Unreleased]` above it. A test fails if the newest changelog heading and
+   `config.yaml` disagree.
+2. Merge it, then tag the merge commit and push the tag:
+   `git tag v0.2.1 && git push origin v0.2.1`.
+3. The Release workflow publishes the GitHub release with that version's
+   changelog section as its notes. It refuses a tag that does not match
+   `config.yaml` or has no changelog section; `python dev/release_notes.py v0.2.1`
+   runs the same check locally.
