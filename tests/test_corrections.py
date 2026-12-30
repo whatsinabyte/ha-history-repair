@@ -51,7 +51,15 @@ class _FakeHomeAssistantClient:
 
 
 class TestValidateNewValue:
-    @given(st.floats(allow_nan=False, allow_infinity=False, width=32))
+    @given(
+        st.floats(
+            allow_nan=False,
+            allow_infinity=False,
+            width=32,
+            min_value=-999999986991104.0,
+            max_value=999999986991104.0,
+        )
+    )
     @example(0.0)
     @example(-2000.0)  # the impossible temperature from the design document
     @example(20.5)
@@ -110,11 +118,40 @@ class TestValidateNewValue:
             "the states table can hold."
         )
 
+    @pytest.mark.parametrize("value", ["1e308", "-1e300", "1e16", "9e15"])
+    def test_a_value_too_large_for_the_statistics_arithmetic_is_refused(self, value: str) -> None:
+        # A mean over 1e308 * 300 seconds overflows to inf, which the statistics
+        # rows then store or the database rejects.
+        with pytest.raises(ValidationError, match="too large"):
+            validate_new_value(value)
+
+    @pytest.mark.parametrize("value", ["1e15", "-999999999999999", "1.5e3"])
+    def test_a_large_but_sane_value_is_accepted(self, value: str) -> None:
+        assert validate_new_value(value) == value
+
+    @pytest.mark.parametrize(
+        "value",
+        ["1_000", "٢٠٫٥", "٢٠", "２０", "²", "1 0", "0x10", "1_0e1", "\u00bd"],
+    )
+    def test_only_ascii_number_characters_are_accepted(self, value: str) -> None:
+        # float() also accepts underscores and every script's digits; the raw text
+        # is what gets stored, and Home Assistant reads it back as a plain float.
+        with pytest.raises(ValidationError, match="not a number"):
+            validate_new_value(value)
+
     def test_a_value_of_exactly_the_column_length_is_accepted(self) -> None:
-        exactly_fitting = "1" * MAX_STATE_LENGTH
+        exactly_fitting = "0." + "1" * (MAX_STATE_LENGTH - 2)
         assert validate_new_value(exactly_fitting) == exactly_fitting
 
-    @given(st.floats(allow_nan=False, allow_infinity=False, width=32))
+    @given(
+        st.floats(
+            allow_nan=False,
+            allow_infinity=False,
+            width=32,
+            min_value=-999999986991104.0,
+            max_value=999999986991104.0,
+        )
+    )
     def test_surrounding_whitespace_is_stripped(self, value: float) -> None:
         text = repr(value)
         assume(len(text) <= MAX_STATE_LENGTH)
@@ -182,6 +219,44 @@ class TestNormaliseNote:
     @pytest.mark.parametrize("note", [None, "", "   ", "\n\t "])
     def test_blank_notes_become_null(self, note: str | None) -> None:
         assert normalise_note(note) is None
+
+
+class TestStateRowId:
+    @pytest.mark.parametrize(
+        "state_id",
+        [1.9, 2.0, True, False, "٢", "２", "1.5", " 2", "0x2", [2], 2**63, "9" * 30, -1],
+    )
+    def test_only_a_whole_number_or_ascii_digits_names_a_row(
+        self, adapter: FakeAdapter, state_id: object
+    ) -> None:
+        with pytest.raises(ValidationError, match="not a valid state row id"):
+            hr_corrections.apply(
+                adapter,
+                entity_id="sensor.living_room_temperature",
+                state_id=state_id,  # type: ignore[arg-type]
+                expected_original="-2000.0",
+                new_value="20.2",
+                quality="spike",
+                note=None,
+                created_by="marcel",
+            )
+        assert adapter.states[2][2] == "-2000.0"
+
+    @pytest.mark.parametrize("state_id", [2, "2"])
+    def test_an_int_or_its_ascii_digits_is_accepted(
+        self, adapter: FakeAdapter, state_id: object
+    ) -> None:
+        correction = hr_corrections.apply(
+            adapter,
+            entity_id="sensor.living_room_temperature",
+            state_id=state_id,  # type: ignore[arg-type]
+            expected_original="-2000.0",
+            new_value="20.2",
+            quality="spike",
+            note=None,
+            created_by="marcel",
+        )
+        assert correction.state_id == 2
 
 
 class TestApply:

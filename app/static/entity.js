@@ -170,7 +170,9 @@
 
   function renderSuspects() {
     if (!suspectSection) return;
-    suspectSection.hidden = points.length === 0;
+    /* Kept in place for a range with nothing in it: hiding it shortens the page,
+       and the browser then moves a reader who had scrolled down to the top. */
+    suspectSection.hidden = false;
     suspectsEmpty.hidden = suspects.length > 0;
     const unit = entity.unit ? ` ${entity.unit}` : '';
     const shown = showAllSuspects ? suspects : suspects.slice(0, SUSPECTS_SHOWN);
@@ -608,7 +610,7 @@
   /* Says why the scan listed this hour, and lets the user accept its level. */
   async function explainListing() {
     if (!at) return;
-    const data = await HC.get('api/problems');
+    const data = await HC.whileScanning(() => HC.get('api/problems'));
     const problem = data.problems.find((p) => p.entity_id === entity.entity_id && p.ts === at);
     if (!problem) return;
     const because = document.getElementById('listed-because');
@@ -726,12 +728,15 @@
 
   /* A counter's problem is a jump in its running total, which the readings
      cannot show: the graph of it goes first. */
+  let totalsNumber = 0;
   async function loadTotals(start, end) {
     const section = document.getElementById('totals');
     if (!section || !at) return;
+    const mine = ++totalsNumber;
     const data = await HC.get(
       `api/entities/${encodeURIComponent(entity.entity_id)}/totals?start=${start}&end=${end}`
     );
+    if (mine !== totalsNumber) return; /* a newer request has taken over */
     const listed = data.changes.find((c) => c.ts === at);
     section.hidden = data.changes.length === 0;
     document.getElementById('readings-heading').hidden = section.hidden;
@@ -807,7 +812,13 @@
     rangeWindow.textContent = `${HC.formatDate(start)} – ${HC.formatDate(windowEnd)}`;
   }
 
+  /* Each load is numbered. The slider is not disabled while a request is out, so
+     a slow earlier answer could otherwise arrive after a later one and draw the
+     graph, the suspects and the count for the wrong threshold. */
+  let loadNumber = 0;
+
   async function load() {
+    const number = ++loadNumber;
     // The open range refers to readings that are about to be replaced.
     closeRange();
     const seconds = windowSpan();
@@ -834,6 +845,7 @@
         `api/entities/${encodeURIComponent(entity.entity_id)}/states`
         + `?start=${start}&end=${end}&threshold=${threshold}`
       );
+      if (number !== loadNumber) return; /* a newer load has taken over */
       /* Non-numeric states ('unknown', 'unavailable') cannot be plotted, but
          they are still real rows a user may want to correct — they are kept
          in `points` and drawn as gaps. */
@@ -847,6 +859,7 @@
       renderSuspects();
       await loadTotals(start, end);
       if (at) await loadChain(adjusting ? adjusting.ts : at);
+      if (number !== loadNumber) return;
 
       const plottable = points.filter((p) => p.numeric_value !== null).length;
       const nonNumeric = points.length - plottable;
@@ -891,16 +904,19 @@
         backfillToggle.setAttribute('aria-pressed', String(showAverages));
       }
     } catch (err) {
+      if (number !== loadNumber) return;
       pointCount.textContent = '';
       HC.toast(err.message, 'error');
     } finally {
-      chartLoading.hidden = true;
-      rangeSelect.disabled = false;
-      // updateNavState() already disables range-next at the latest window —
-      // re-enabling it unconditionally here would undo that.
-      updateNavState();
-      rangePrev.disabled = false;
-      syncRange();
+      if (number === loadNumber) {
+        chartLoading.hidden = true;
+        rangeSelect.disabled = false;
+        // updateNavState() already disables range-next at the latest window —
+        // re-enabling it unconditionally here would undo that.
+        updateNavState();
+        rangePrev.disabled = false;
+        syncRange();
+      }
     }
   }
 
@@ -1560,6 +1576,26 @@
     });
   }
 
+  /* A reload or Back opens the page at its saved place before the readings are
+     there, when it is only a screen or two tall, so the browser moves it up to
+     fit. The place is kept here instead and restored once the page is full.
+     Inside the overview the page belongs to the overview, which keeps its own. */
+  const scrollKey = `hr-scroll:${window.location.pathname}${window.location.search}`;
+  /* Only a reload or Back returns to a saved place; a fresh visit opens at the top. */
+  const navigation = performance.getEntriesByType('navigation')[0];
+  const returning = navigation && ['reload', 'back_forward'].includes(navigation.type);
+  if (!returning) sessionStorage.removeItem(scrollKey);
+  if (!window.HR_EMBED) {
+    window.history.scrollRestoration = 'manual';
+    window.addEventListener('pagehide', () => {
+      sessionStorage.setItem(scrollKey, String(window.scrollY));
+    });
+  }
+
   buildChart();
-  load();
+  load().then(() => {
+    const saved = window.HR_EMBED ? null : sessionStorage.getItem(scrollKey);
+    sessionStorage.removeItem(scrollKey);
+    if (saved !== null) window.scrollTo(0, Number(saved));
+  });
 })();

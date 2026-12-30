@@ -34,9 +34,14 @@ correction handles all three tables in one transaction, never `states` alone.
 The distinction that governs how is the sensor type:
 
 - **Measurement sensors** (`state_class: measurement`) store `mean`, `min`,
-  `max` per bucket. Each bucket is independent, so correcting one rebuilds
-  just its own 5-minute and hourly buckets from the corrected `states` rows —
-  nothing else is affected.
+  `max` per bucket. A reading is in effect until the next state, and Home
+  Assistant carries it into every 5-minute bucket until then, so correcting
+  one rebuilds its own bucket and every one after it up to the one the next
+  state falls in (two buckets for a sensor that reports every few minutes,
+  seven for one that reports every half hour), and the hours around them,
+  from the corrected `states` rows. The oldest hour the recorder has partly
+  purged is moved by what changed (`hr_statistics.amend_partial_hour`) rather
+  than rebuilt from the buckets that are left.
 - **Counter sensors** (`state_class: total` / `total_increasing`) store
   `state` and a cumulative `sum`. An outlier offsets every later `sum` value,
   so a correction cascades forward through every statistics row after it —
@@ -44,9 +49,13 @@ The distinction that governs how is the sensor type:
   (`hr_statistics.py`). The scope (how many rows) is computed and shown to the
   user before the correction is allowed to proceed. A range correction writes
   all its readings first and cascades once, from the earliest.
-  Only the corrected bucket and the next have their increase worked out from
-  the readings (`hr_statistics.shift_totals`); every later one keeps the
-  increase it was stored with, so adjusted totals are not undone.
+  Only the corrected bucket, the buckets its reading is held into, and the
+  next have their increase worked out from the readings
+  (`hr_statistics.shift_totals`); what such a row holds beyond its last reading
+  (an adjusted total, or the part of a bucket before a reset) is carried over,
+  and every later row keeps the increase it was stored with, so adjusted totals
+  are not undone. A `total` sensor's drop is a real step; only a
+  `total_increasing` sensor's is read as a reset.
 - **Unknown sensors** (no statistics of any kind) have nothing beyond the
   state value to keep in sync, so a correction there only ever touches
   `states`.
@@ -71,6 +80,7 @@ All production code is flat modules in `app/`, imported by bare name
 | `hr_postgres.py` | Implements the interface for PostgreSQL, the third backend the recorder supports. Closest to `hr_mariadb.py` in shape; the dialect differences are listed in its module docstring, the sharpest being that an error aborts the whole transaction, so optional queries run inside a SAVEPOINT. | I/O |
 | `hr_corrections.py` | Whether a correction is allowed and what it should contain. No SQL, no HTTP. | **Pure** given its adapter |
 | `hr_adjustments.py` | The log of edits made directly to a running total (a file in the app's folder), and where in an hour to shift from. Home Assistant does the shifting. | No SQL, no HTTP |
+| `hr_jsonlog.py` | Reads and writes the small JSON state files safely: a file that is not valid is set aside and read as empty, one entry that cannot be read is left out and the file kept aside, and a write is flushed to disk before it replaces the old file. | File I/O |
 | `hr_chain.py` | Which sensors are calculated from which, from their `source` attribute. | **Pure** |
 | `hr_statistics.py` | The 5-minute (time-weighted) and hourly statistics arithmetic, and the counter cascade. Verified against a real Home Assistant, not derived from the schema alone. | **Pure** |
 | `hr_outliers.py` | Automatic candidate detection — a rolling-window Hampel filter (local median/MAD) — the ranking of those candidates into a suspect list, and the scan of hourly statistics across every sensor. | **Pure** |

@@ -89,7 +89,7 @@
 
   async function loadProblems() {
     try {
-      found = (await HC.get('api/problems')).problems;
+      found = (await HC.whileScanning(() => HC.get('api/problems'))).problems;
       renderProblems();
     } catch (err) {
       /* The list below still works without the scan. */

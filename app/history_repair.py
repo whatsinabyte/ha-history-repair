@@ -222,6 +222,18 @@ def main() -> None:
     serve(app, config.port)
 
 
+def needs_review(db: Any) -> bool:
+    """Whether any correction needs review.
+
+    Before onboarding there is no audit table, so nothing can need review, and
+    asking would fail with a traceback in the log every poll for as long as
+    onboarding takes.
+    """
+    if not db.check_health().audit_table_ready:
+        return False
+    return bool(db.find_orphaned_corrections())
+
+
 def start_mqtt_publisher(app: Any) -> None:
     """A daemon thread publishing the "needs review" entity, if a broker is
     discovered — see hr_mqtt.py. A no-op otherwise; MQTT is advisory and this
@@ -239,7 +251,7 @@ def start_mqtt_publisher(app: Any) -> None:
     stop_event = threading.Event()
     thread = threading.Thread(
         target=run_publisher_loop,
-        args=(discovered, ADDON_VERSION, lambda: bool(db.find_orphaned_corrections()), stop_event),
+        args=(discovered, ADDON_VERSION, lambda: needs_review(db), stop_event),
         daemon=True,
         name="mqtt-publisher",
     )

@@ -28,6 +28,7 @@ import itertools
 import os
 import shutil
 import sqlite3
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -249,6 +250,33 @@ class TestEntityBrowser:
 
     def test_search_wildcards_are_escaped(self, db: SQLiteAdapter) -> None:
         assert db.count_entities(search="%") == 0
+
+    @pytest.mark.parametrize(
+        ("sort", "sort_dir"),
+        [
+            ("corrections", "asc"),
+            ("corrections", "desc"),
+            ("last_updated", "asc"),
+            ("last_updated", "desc"),
+        ],
+    )
+    def test_equal_sort_keys_are_ordered_by_entity_id_so_paging_is_stable(
+        self, db: SQLiteAdapter, sort: str, sort_dir: str
+    ) -> None:
+        whole = db.list_entities(sort=sort, sort_dir=sort_dir, limit=100)
+        paged: list[str] = []
+        for offset in range(0, len(whole), 2):
+            page = db.list_entities(sort=sort, sort_dir=sort_dir, limit=2, offset=offset)
+            paged.extend(e.entity_id for e in page)
+        assert paged == [e.entity_id for e in whole]
+        key = (
+            (lambda e: e.correction_count)
+            if sort == "corrections"
+            else (lambda e: e.last_updated_ts)
+        )
+        for before, after in itertools.pairwise(whole):
+            if key(before) == key(after):
+                assert before.entity_id < after.entity_id
 
     def test_paging_walks_the_whole_list_without_repeats(self, db: SQLiteAdapter) -> None:
         total = db.count_entities()
@@ -1035,15 +1063,31 @@ class TestCounterCascade:
 
             hourly = db.fetch_statistics(stats_metadata_id, hour1, hour1 + HOURLY_SECONDS)
             assert len(hourly) == 1
-            # With no 5-minute rows left to rebuild from, and nothing before
-            # this hour either, the fallback treats it as the zero point:
-            # the state is whatever the hourly row already held (there is no
-            # surviving raw bucket to recompute it from), but the sum must
-            # still come out as a real, non-crashing cascade result.
+            # With no 5-minute rows left to rebuild from, and nothing before this hour
+            # either, the hour is the zero point and its total is what its readings add,
+            # as Home Assistant compiles it: 150, then 110 (read as a reset: +110), then
+            # 120 (+10).
             assert hourly[0].state is not None
-            assert float(hourly[0].sum) == pytest.approx(0.0)
+            assert float(hourly[0].sum) == pytest.approx(120.0)
         finally:
             _delete_bulk_test_entity(config, entity_id)
+
+
+class TestInterruptedWrite:
+    def test_an_interrupt_inside_a_write_does_not_leave_the_lock_held(
+        self, db: SQLiteAdapter, config: SQLiteConfig
+    ) -> None:
+        with pytest.raises(KeyboardInterrupt), db._transaction():
+            raise KeyboardInterrupt
+        # The same thread can write again, and another connection is not locked out.
+        with db._transaction() as cur:
+            cur.execute("SELECT 1")
+        other = sqlite3.connect(config.path, timeout=0.2)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("ROLLBACK")
+        finally:
+            other.close()
 
 
 class TestLockRetry:
@@ -1363,6 +1407,77 @@ class TestBulkCorrectionIntegration:
         finally:
             _delete_bulk_test_entity(config, entity_id)
 
+    @pytest.mark.parametrize("nearest", ["nan", "inf", "-inf"])
+    def test_interpolation_refuses_an_anchor_that_is_not_a_finite_number(
+        self, db: SQLiteAdapter, config: Any, nearest: str
+    ) -> None:
+        # The nearest reading after the range is not a usable number. Interpolating
+        # from it wrote 'nan' or 'inf' into the history, so there is no anchor at all.
+        entity_id = "sensor.bulk_it_bad_anchor"
+        base = self.BASE
+        readings = [
+            (base, "10.0"),
+            (base + 300, "-999.0"),
+            (base + 600, "-999.0"),
+            (base + 900, nearest),
+            (base + 1200, "30.0"),
+        ]
+        _create_bulk_test_entity(config, entity_id, readings)
+        try:
+            with pytest.raises(InvalidRange, match="Cannot interpolate"):
+                db.apply_bulk_correction(
+                    entity_id=entity_id,
+                    start_ts=base + 300,
+                    end_ts=base + 900,
+                    strategy="interpolate",
+                    value=None,
+                    quality=Quality.FROZEN,
+                    note=None,
+                    created_by="pytest",
+                )
+            assert not db.bulk_correction_preview(entity_id, base + 300, base + 900).can_interpolate
+            values = [p.value for p in db.fetch_states(entity_id, base + 300, base + 900).points]
+            assert values == ["-999.0", "-999.0"]
+        finally:
+            _delete_bulk_test_entity(config, entity_id)
+
+    def test_two_identical_bulk_corrections_at_once_correct_each_row_once(
+        self, db: SQLiteAdapter, bulk_entity: str
+    ) -> None:
+        # Both see the same rows as correctable; the second must find them already
+        # corrected once the first has committed, not write a second audit row each.
+        barrier = threading.Barrier(3)
+        results: list[Any] = []
+
+        def run() -> None:
+            barrier.wait()
+            try:
+                results.append(
+                    db.apply_bulk_correction(
+                        entity_id=bulk_entity,
+                        start_ts=self.BASE + 300,
+                        end_ts=self.BASE + 1200,
+                        strategy="constant",
+                        value="20.0",
+                        quality=Quality.FROZEN,
+                        note=None,
+                        created_by="pytest",
+                    )
+                )
+            except Exception as err:  # noqa: BLE001 - reported below
+                results.append(err)
+
+        threads = [threading.Thread(target=run) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+
+        assert all(not isinstance(r, Exception) for r in results), results
+        assert sum(r.applied for r in results) == 3
+        active = [c for c in db.list_corrections(entity_id=bulk_entity) if c.restored_at is None]
+        assert len({c.state_id for c in active}) == len(active) == 3
+
     def test_constant_strategy_writes_every_row_through_real_sql(
         self, db: SQLiteAdapter, bulk_entity: str
     ) -> None:
@@ -1386,6 +1501,59 @@ class TestBulkCorrectionIntegration:
         assert by_ts[self.BASE + 900] == "20.0"
         assert by_ts[self.BASE] == "10.0"
         assert by_ts[self.BASE + 1200] == "30.0"
+
+    def test_a_reading_changed_while_the_bulk_waited_is_refused_not_corrected_twice(
+        self, db: SQLiteAdapter, bulk_entity: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Another correction committed between reading the rows and locking them.
+        real = db._bulk_target_rows
+
+        def stale(cur: Any, entity_id: str, start_ts: float, end_ts: float) -> list[dict[str, Any]]:
+            rows = real(cur, entity_id, start_ts, end_ts)
+            rows[1]["state"] = "not what it holds now"
+            return rows
+
+        monkeypatch.setattr(db, "_bulk_target_rows", stale)
+        before = [p.value for p in db.fetch_states(bulk_entity, 0, 2_000_000_000).points]
+        with pytest.raises(ConcurrentModification):
+            db.apply_bulk_correction(
+                entity_id=bulk_entity,
+                start_ts=self.BASE + 150,
+                end_ts=self.BASE + 1050,
+                strategy="constant",
+                value="20.0",
+                quality=Quality.BAD_COMM,
+                note=None,
+                created_by="pytest",
+            )
+        after = [p.value for p in db.fetch_states(bulk_entity, 0, 2_000_000_000).points]
+        assert after == before
+        assert db.list_corrections(entity_id=bulk_entity) == []
+
+    def test_restoring_many_corrections_looks_the_entity_up_once(
+        self, db: SQLiteAdapter, bulk_entity: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        result = db.apply_bulk_correction(
+            entity_id=bulk_entity,
+            start_ts=self.BASE + 150,
+            end_ts=self.BASE + 1050,
+            strategy="constant",
+            value="20.0",
+            quality=Quality.BAD_COMM,
+            note=None,
+            created_by="pytest",
+        )
+        calls: list[str] = []
+        real = db.get_statistics_metadata
+
+        def counting(entity_id: str) -> Any:
+            calls.append(entity_id)
+            return real(entity_id)
+
+        monkeypatch.setattr(db, "get_statistics_metadata", counting)
+        outcome = db.restore_corrections(result.correction_ids, "pytest")
+        assert outcome.restored == 3
+        assert calls == [bulk_entity]
 
     def test_interpolate_strategy_ramps_linearly(self, db: SQLiteAdapter, bulk_entity: str) -> None:
         db.apply_bulk_correction(

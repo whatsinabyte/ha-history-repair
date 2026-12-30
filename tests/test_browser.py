@@ -1036,6 +1036,103 @@ class TestGraphPage:
             slider.dispatch_event("input")
         expect(slider).to_have_attribute("aria-valuetext", "Threshold 6.5")
 
+    def test_a_slow_answer_for_an_old_threshold_does_not_overwrite_a_newer_one(
+        self, page: Any, adapter: FakeAdapter
+    ) -> None:
+        # The slider stays usable while a request is out, so answers can arrive out of
+        # order. The graph must end up showing the threshold the slider is at.
+        entity = "sensor.noisy_e2e"
+        adapter.add_entity(entity, SensorType.MEASUREMENT)
+        now = time.time()
+        for index in range(60):
+            wobble = (0.0, 0.6, -0.5, 0.9, -0.8)[index % 5]
+            value = 20.0 + wobble + (7.0 if index in (20, 41) else 0.0)
+            adapter.add_state(entity, 900 + index, now - (60 - index) * 600, str(value))
+        counts = {}
+        for threshold in (1, 8):
+            url = f"{page.base_url}/api/entities/{entity}/states?threshold={threshold}"
+            counts[threshold] = len(page.request.get(url).json()["suspects"])
+        assert counts[1] != counts[8], counts
+
+        _goto(page, f"/entity/{entity}")
+        held: list[Any] = []
+
+        def hold_the_first(route: Any) -> None:
+            if "threshold=1&" in route.request.url + "&" and not held:
+                held.append(route)  # answered later, by the test
+            else:
+                route.continue_()
+
+        page.route("**/api/entities/*/states*", hold_the_first)
+        slider = page.locator("#sensitivity")
+        slider.fill("1")
+        slider.dispatch_event("input")
+        page.wait_for_timeout(600)  # the 200 ms debounce has fired and the request is held
+        assert held, "the first request was not made"
+        slider.fill("8")
+        slider.dispatch_event("input")
+        suspects = counts[8]
+        expect(page.locator("#point-count")).to_contain_text(f"{suspects} suspect")
+        held[0].continue_()  # now the old answer arrives, late
+        page.wait_for_timeout(800)
+        expect(page.locator("#point-count")).to_contain_text(f"{suspects} suspect")
+        expect(page.locator("#point-count")).not_to_contain_text(f"{counts[1]} suspect")
+
+    def test_the_page_keeps_its_place_across_a_reload(self, page: Any) -> None:
+        page.set_viewport_size({"width": 1280, "height": 500})
+        _goto(page, f"/entity/{ENTITY}")
+        expect(page.locator("#point-count")).to_contain_text("points plotted")
+        page.evaluate("() => window.scrollTo(0, 600)")
+        page.wait_for_timeout(200)
+        before = page.evaluate("() => window.scrollY")
+        assert before > 300
+
+        def slowly(route: Any) -> None:
+            # Until the readings arrive the page is short, and the browser moves it up.
+            page.wait_for_timeout(1200)
+            route.continue_()
+
+        page.route("**/api/entities/*/states*", slowly)
+        page.reload(wait_until="load")
+        expect(page.locator("#point-count")).to_contain_text("points plotted")
+        page.wait_for_timeout(300)
+        assert abs(page.evaluate("() => window.scrollY") - before) < 50
+
+    def test_a_fresh_visit_does_not_open_at_an_old_scroll_position(self, page: Any) -> None:
+        page.set_viewport_size({"width": 1280, "height": 500})
+        _goto(page, f"/entity/{ENTITY}")
+        expect(page.locator("#point-count")).to_contain_text("points plotted")
+        page.evaluate("() => window.scrollTo(0, 600)")
+        page.wait_for_timeout(200)
+        assert page.evaluate("() => window.scrollY") > 300
+        page.click("#side-overview")  # leave, then open the same sensor again by a plain visit
+        expect(page.locator("#problems-summary")).to_be_visible()
+        _goto(page, f"/entity/{ENTITY}")
+        expect(page.locator("#point-count")).to_contain_text("points plotted")
+        page.wait_for_timeout(300)
+        assert page.evaluate("() => window.scrollY") < 50
+
+    def test_the_overview_tries_again_when_the_first_scan_is_still_running(self, page: Any) -> None:
+        calls = {"count": 0}
+
+        def busy_once(route: Any) -> None:
+            calls["count"] += 1
+            if calls["count"] == 1:
+                route.fulfill(
+                    status=503,
+                    headers={"Retry-After": "1", "Content-Type": "application/json"},
+                    body='{"error": "The sensors are being scanned.", "kind": "scanning"}',
+                )
+            else:
+                route.continue_()
+
+        page.route("**/api/problems*", busy_once)
+        _goto(page, "/")
+        summary = page.locator("#problems-summary")
+        expect(summary).not_to_have_text("Scanning…", timeout=8000)
+        expect(summary).not_to_contain_text("being scanned")
+        assert calls["count"] >= 2
+
     def test_the_range_buttons_show_and_set_the_range(self, page: Any) -> None:
         _goto(page, f"/entity/{ENTITY}")
         seven = page.locator("#range-buttons button[data-range='604800']")
@@ -1874,6 +1971,16 @@ class TestOnboarding:
 
 
 class TestEmptyRange:
+    def test_an_empty_range_keeps_the_suspects_section_so_the_page_does_not_shrink(
+        self, page: Any, adapter: FakeAdapter
+    ) -> None:
+        adapter.add_entity("sensor.silent", SensorType.MEASUREMENT)
+        adapter.add_statistics_metadata("sensor.silent")
+        _goto(page, "/entity/sensor.silent")
+        expect(page.locator("#empty-notice")).to_be_visible()
+        expect(page.locator("#suspects")).to_be_visible()
+        expect(page.locator("#suspects-empty")).to_be_visible()
+
     def test_an_empty_range_explains_itself_instead_of_showing_a_blank_chart(
         self, page: Any, adapter: FakeAdapter
     ) -> None:
@@ -2712,6 +2819,36 @@ class TestEditingInsideTheOverview:
         with page.expect_request("**/api/problems*"):
             page.locator("#problem-list [data-close]").click()
         expect(page.locator("#problem-list .detail")).to_have_count(0)
+
+    def test_closing_a_sensor_after_a_correction_keeps_its_row_in_view(
+        self, page: Any, adapter: FakeAdapter
+    ) -> None:
+        # The lists reload when a sensor that was changed is closed. Wiping them to a
+        # single "Loading…" row first collapsed the page, so the row that had been open
+        # (far down the table) ended up off the screen and the reader at the top.
+        self._humidity(adapter)
+        for index in range(40):
+            adapter.add_entity(f"sensor.filler_{index:02d}")
+        page.set_viewport_size({"width": 1280, "height": 600})
+        _goto(page, "/")
+        row = page.locator("#entity-rows tr", has_text=self.HUMIDITY)
+        expect(row).to_have_count(1)
+        row.locator("a").first.click()
+        frame = page.frame_locator("#entity-rows iframe")
+        expect(frame.locator("#point-count")).to_contain_text("points plotted")
+        self._click_point(page, "p.value === -8")
+        frame.locator("#p-new").fill("50,5")
+        frame.locator("#p-save").click()
+        expect(page.locator("#toast")).to_contain_text("Correction saved")
+
+        with page.expect_request("**/api/entities?*"):
+            page.locator("#entity-rows [data-close]").click()
+        reopened = page.locator("#entity-rows tr", has_text=self.HUMIDITY)
+        expect(reopened).to_have_count(1)
+        page.wait_for_timeout(300)
+        box = reopened.bounding_box()
+        assert box is not None
+        assert 0 <= box["y"] <= 600 - box["height"], box
 
     def test_correct_a_range_from_the_open_sensor(self, page: Any, adapter: FakeAdapter) -> None:
         now = time.time() // 3600 * 3600

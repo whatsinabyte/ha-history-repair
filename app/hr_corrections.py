@@ -30,9 +30,14 @@ MAX_BULK_CACHE_REFRESH_HOURS = 24
 
 # The states.state column is VARCHAR(255) in every supported schema.
 MAX_STATE_LENGTH = 255
+MAX_STATE_ROW_ID = 2**63 - 1
 
 # The note column is likewise VARCHAR(255).
 MAX_NOTE_LENGTH = 255
+# Larger than any reading a sensor reports, small enough that the statistics
+# arithmetic (a reading times 300 seconds, summed) cannot overflow to infinity.
+MAX_CORRECTED_MAGNITUDE = 1e15
+_NUMBER_CHARACTERS = frozenset("0123456789+-.eE")
 
 # All three sensor types are correctable. A counter took longer because its
 # `sum` is cumulative: correcting one reading means rebuilding every running
@@ -94,7 +99,30 @@ def validate_new_value(raw: object) -> str:
         ) from None
     if math.isnan(number) or math.isinf(number):
         raise ValidationError("The corrected value must be a finite number.")
+    if abs(number) > MAX_CORRECTED_MAGNITUDE:
+        raise ValidationError(
+            f"The corrected value is too large: the largest accepted is {MAX_CORRECTED_MAGNITUDE:.0e}."
+        )
+    # float() also takes underscores and every script's digits; the text is
+    # stored as typed, so only plain ASCII number characters get through.
+    if not _NUMBER_CHARACTERS.issuperset(value):
+        raise ValidationError(
+            f"'{value}' is not a number. This add-on corrects numeric sensor values only."
+        )
     return value
+
+
+def _state_row_id(state_id: object) -> int:
+    """A whole number, or a string of ASCII digits; int() alone also takes 1.9 and True."""
+    number: int | None = None
+    if isinstance(state_id, int) and not isinstance(state_id, bool):
+        number = state_id
+    elif isinstance(state_id, str) and state_id.isascii() and state_id.isdecimal():
+        number = int(state_id)
+    # A row id is a BIGINT; anything larger would overflow the driver, not just match nothing.
+    if number is not None and 0 < number <= MAX_STATE_ROW_ID:
+        return number
+    raise ValidationError(f"'{state_id}' is not a valid state row id.")
 
 
 def validate_sensor_type(sensor_type: SensorType) -> None:
@@ -111,6 +139,8 @@ def normalise_note(note: str | None) -> str | None:
     """Trim a note to what the column holds; empty notes are stored as NULL."""
     if note is None:
         return None
+    if not isinstance(note, str):
+        raise ValidationError("The note must be text.")
     trimmed = note.strip()[:MAX_NOTE_LENGTH]
     return trimmed or None
 
@@ -132,10 +162,7 @@ def apply(
     value = validate_new_value(new_value)
     parsed_quality = parse_quality(quality)
 
-    try:
-        target_row = int(state_id)
-    except (TypeError, ValueError):
-        raise ValidationError(f"'{state_id}' is not a valid state row id.") from None
+    target_row = _state_row_id(state_id)
 
     # A sensor with statistics needs its 5-minute and hourly buckets rebuilt
     # in the same transaction, or the statistics graph and the energy

@@ -246,6 +246,28 @@ class TestConnect:
         with pytest.raises(HomeAssistantApiError, match="Could not reach Home Assistant"):
             client._connect()
 
+    @pytest.mark.parametrize(
+        "failure", [TimeoutError("timed out"), OSError("reset"), ValueError("not json")]
+    )
+    def test_a_failure_during_the_handshake_is_an_api_error_and_closes_the_socket(
+        self, monkeypatch: Any, failure: Exception
+    ) -> None:
+        # Every caller catches HomeAssistantApiError only; a raw timeout from the
+        # handshake used to escape, turning a saved correction into a 500 and leaving a
+        # phantom adjustment in the log.
+        class Timeout(FakeSocket):
+            def recv(self) -> str:
+                if len(self.sent) >= 1:
+                    raise failure
+                return super().recv()
+
+        socket = Timeout()
+        monkeypatch.setattr(_websocket_module, "create_connection", lambda url, **kw: socket)
+        client = HomeAssistantClient(ApiConfig(url="ws://test", token="t"))
+        with pytest.raises(HomeAssistantApiError, match="handshake"):
+            client._connect()
+        assert socket.closed
+
     def test_a_successful_connection_is_authenticated_and_returned(self, monkeypatch: Any) -> None:
         socket = FakeSocket()
         monkeypatch.setattr(_websocket_module, "create_connection", lambda url, **kw: socket)

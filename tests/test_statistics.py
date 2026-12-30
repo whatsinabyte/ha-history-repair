@@ -28,11 +28,13 @@ from hr_statistics import (
     MeasurementBucket,
     Reading,
     affected_by,
+    amend_partial_hour,
     backfill_from_statistics,
     bucket_start,
     cascade_sums,
     convert_unit,
     is_reset,
+    reading_increase,
     recompute_short_term,
     shift_totals,
     summarise_hourly,
@@ -585,6 +587,48 @@ class TestAdvise:
         assert advise(path) == Advice("sensor.integral", "starts_here")
 
 
+class TestAmendPartialHour:
+    @staticmethod
+    def _bucket(start: float, mean: float, low: float, high: float) -> MeasurementBucket:
+        return MeasurementBucket(start, mean, low, high)
+
+    def test_the_mean_moves_by_the_change_over_the_full_hour(self) -> None:
+        # Six of twelve buckets survive; one changed from 20 to 21.
+        stored = self._bucket(0, 12.0, 5.0, 20.0)
+        siblings = [self._bucket(1800.0 + 300 * i, 20.0, 20.0, 20.0) for i in range(6)]
+        siblings[0] = self._bucket(1800.0, 21.0, 21.0, 21.0)
+        before = {1800.0: self._bucket(1800.0, 20.0, 20.0, 20.0)}
+
+        amended = amend_partial_hour(stored, siblings, before)
+
+        assert amended.mean == pytest.approx(12.0 + 1 / 12)
+
+    def test_an_extreme_from_the_purged_part_is_kept(self) -> None:
+        stored = self._bucket(0, 12.0, 5.0, 40.0)
+        siblings = [self._bucket(1800.0, 21.0, 21.0, 21.0), self._bucket(2100.0, 20.0, 20.0, 20.0)]
+        before = {1800.0: self._bucket(1800.0, 20.0, 20.0, 20.0)}
+
+        amended = amend_partial_hour(stored, siblings, before)
+
+        assert (amended.min, amended.max) == (5.0, 40.0)
+
+    def test_an_extreme_from_a_surviving_bucket_follows_the_correction(self) -> None:
+        # The stored maximum was the spike in a bucket that is still here.
+        stored = self._bucket(0, 30.0, 5.0, 500.0)
+        siblings = [self._bucket(1800.0, 21.0, 21.0, 21.0), self._bucket(2100.0, 20.0, 5.0, 20.0)]
+        before = {1800.0: self._bucket(1800.0, 500.0, 500.0, 500.0)}
+
+        amended = amend_partial_hour(stored, siblings, before)
+
+        assert (amended.min, amended.max) == (5.0, 21.0)
+
+    def test_an_hour_with_no_stored_values_is_summarised_from_what_is_there(self) -> None:
+        stored = MeasurementBucket(0, None, None, None)
+        siblings = [self._bucket(1800.0, 21.0, 20.0, 22.0)]
+        amended = amend_partial_hour(stored, siblings, {})
+        assert (amended.mean, amended.min, amended.max) == (None, 20.0, 22.0)
+
+
 class TestShiftTotals:
     @staticmethod
     def _rows(*pairs: tuple[float, float]) -> list[CounterBucket]:
@@ -598,6 +642,88 @@ class TestShiftTotals:
         rebuilt = shift_totals(rows, [110, 115, 120, 130], affected, CounterBucket(0.0, 100, 0.0))
 
         assert [r.sum for r in rebuilt] == [10, 15, 20, 1030]
+
+    def test_an_adjustment_in_an_affected_row_survives_the_correction(self) -> None:
+        # +50 was added to every total from the third row on, as "Adjust this total" does.
+        # Correcting the reading before it reworks that row, which must keep the 50.
+        rows = self._rows((110, 10), (120, 70), (130, 80))
+        affected = [True, True, False]
+        steps: list[tuple[float, float] | None] = [(5, 10), (15, 10), None]
+
+        rebuilt = shift_totals(
+            rows, [105, 120, 130], affected, CounterBucket(0.0, 100, 0.0), steps=steps
+        )
+
+        assert [r.sum for r in rebuilt] == [5, 70, 80]
+
+    def test_an_adjustment_in_the_corrected_row_itself_survives(self) -> None:
+        rows = self._rows((110, 60), (120, 70))
+        rebuilt = shift_totals(
+            rows,
+            [105, 120],
+            [True, True],
+            CounterBucket(0.0, 100, 0.0),
+            steps=[(5, 10), (15, 10)],
+        )
+        assert [r.sum for r in rebuilt] == [55, 70]
+
+    def test_a_reset_inside_a_bucket_is_kept_when_nothing_in_it_changed(self) -> None:
+        # The second row holds 136.5 and then, after a reset, 2.162, so Home Assistant
+        # added (136.5 - 135.5) + 2.162. Nothing in it was corrected: its step stays.
+        rows = self._rows((135.5, 35.5), (2.162, 38.662))
+        rebuilt = shift_totals(
+            rows,
+            [135.5, 2.162],
+            [True, True],
+            CounterBucket(0.0, 134.5, 34.5),
+            steps=[(1.0, 1.0), (3.162, 3.162)],
+        )
+        assert [round(r.sum or 0, 3) for r in rebuilt] == [35.5, 38.662]
+
+    def test_a_rewritten_anchor_leaves_only_a_real_adjustment_to_carry_over(self) -> None:
+        # The row before the first has already been corrected, from 150 to 155, and its
+        # total from 50 to 55 (it was stored as 50). The next row was stored with a step of
+        # 10, which its readings explained, so nothing extra is carried over.
+        rows = self._rows((160, 60))
+        anchor_stored = CounterBucket(0.0, 155, 50.0)
+        rebuilt = shift_totals(
+            rows, [160], [True], anchor_stored, previous_total=55.0, steps=[(5.0, 10.0)]
+        )
+        assert [r.sum for r in rebuilt] == [60.0]
+
+    def test_a_spike_and_the_reset_it_caused_are_both_removed(self) -> None:
+        # 5000 is a spike; the row after it "reset" back to 103. Neither stored step is an
+        # adjustment, so correcting the spike must leave a plain +1 step, not a reset.
+        rows = self._rows((5000, 4900), (103, 5003), (104, 5004))
+        rebuilt = shift_totals(
+            rows,
+            [102, 103, 104],
+            [True, True, False],
+            CounterBucket(0.0, 100, 0.0),
+            steps=[(2.0, 4900.0), (1.0, 103.0), None],
+        )
+        assert [r.sum for r in rebuilt] == [2, 3, 4]
+
+    def test_without_steps_a_row_is_worked_out_from_its_last_reading(self) -> None:
+        rows = self._rows((5000, 4900), (104, 5004))
+        rebuilt = shift_totals(rows, [102, 104], [True, True], CounterBucket(0.0, 100, 0.0))
+        assert [r.sum for r in rebuilt] == [2, 4]
+
+
+class TestReadingIncrease:
+    def test_every_reading_in_a_bucket_counts_not_only_the_last(self) -> None:
+        # Up to 5000 (+4900) and then a fall that reads as a reset (+102): 5002.
+        assert reading_increase([100.0, 5000.0, 102.0]) == 5002.0
+
+    def test_steady_readings_add_their_rise(self) -> None:
+        assert reading_increase([100.0, 100.5, 101.0]) == pytest.approx(1.0)
+
+    def test_a_fall_is_not_a_reset_for_a_total(self) -> None:
+        assert reading_increase([100.0, 40.0], total_increasing=False) == -60.0
+
+    def test_one_reading_or_none_adds_nothing(self) -> None:
+        assert reading_increase([100.0]) == 0.0
+        assert reading_increase([]) == 0.0
 
     def test_a_purged_corrected_time_still_reaches_the_row_after(self) -> None:
         assert affected_by([900.0, 1200.0], frozenset({300.0}), 0.0) == [True, False]

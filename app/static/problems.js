@@ -63,17 +63,24 @@
     )).join('');
   }
 
-  async function load() {
+  // `keep` leaves the list on screen while the scan runs; see entities.js.
+  let loadNumber = 0;
+  async function load(keep = false) {
+    const number = ++loadNumber;
     summary.textContent = 'Scanning…';
-    list.replaceChildren();
+    if (!keep) list.replaceChildren();
     try {
-      const data = await HC.get(`api/problems?days=${days.value}`);
+      const data = await HC.whileScanning(
+        () => HC.get(`api/problems?days=${days.value}`),
+        () => number === loadNumber,
+      );
+      if (number !== loadNumber) return;
       found = data.problems;
       render();
       document.dispatchEvent(new Event('hr:problems-rendered'));
       loadAccepted().catch(() => {});
     } catch (err) {
-      summary.textContent = err.message;
+      if (number === loadNumber) summary.textContent = err.message;
     }
   }
 
@@ -88,7 +95,7 @@
         days: Number(days.value),
       });
       HC.toast('Accepted. Reset it under "Accepted levels" below.', 'ok');
-      await load();
+      await load(true);
     } catch (err) {
       HC.toast(err.message, 'error');
       done();
@@ -111,9 +118,9 @@
     render();
   });
 
-  days.addEventListener('change', load);
+  days.addEventListener('change', () => load());
   // The back button can bring this page back as it was left.
   window.addEventListener('pageshow', (event) => { if (event.persisted) load(); });
-  document.addEventListener('hr:reload-problems', load);
+  document.addEventListener('hr:reload-problems', () => load(true));
   load();
 })();

@@ -27,6 +27,7 @@ below — rather than defining a third, redundant pair of data classes.
 
 from __future__ import annotations
 
+import itertools
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -149,6 +150,59 @@ def summarise_hourly(buckets: list[MeasurementBucket], start_ts: float) -> Measu
     )
 
 
+def amend_partial_hour(
+    stored: MeasurementBucket,
+    siblings: list[MeasurementBucket],
+    before: dict[float, MeasurementBucket],
+    buckets_in_hour: int = 12,
+) -> MeasurementBucket:
+    """The hourly row after a correction, when part of its hour has been purged.
+
+    The recorder purges 5-minute rows from a cutoff that is rarely on an hour boundary,
+    so the oldest hour keeps only some of its buckets. Averaging just those would
+    replace the stored mean with a different number, and a minimum or maximum that lived
+    in the purged part would be lost for good. Instead the stored row is moved by what
+    the correction changed: its mean by the change in the bucket means over the full
+    hour's twelve, and an extreme is only replaced when it came from a bucket that is
+    still here.
+
+    `siblings` are the hour's buckets as they are now and `before` holds the earlier
+    values of those the correction rewrote, keyed by start.
+    """
+    earlier = [before.get(b.start_ts, b) for b in siblings]
+
+    shift = sum(
+        new.mean - old.mean
+        for new, old in zip(siblings, earlier, strict=True)
+        if new.mean is not None and old.mean is not None
+    )
+    mean = None if stored.mean is None else stored.mean + shift / buckets_in_hour
+
+    def pick(
+        values: list[float | None],
+        old_values: list[float | None],
+        stored_value: float | None,
+        lower: bool,
+    ) -> float | None:
+        now = [v for v in values if v is not None]
+        was = [v for v in old_values if v is not None]
+        new_extreme = (min if lower else max)(now) if now else None
+        if stored_value is None or not was:
+            return new_extreme
+        old_extreme = (min if lower else max)(was)
+        hidden = stored_value < old_extreme if lower else stored_value > old_extreme
+        if hidden and new_extreme is not None:
+            return (min if lower else max)(stored_value, new_extreme)
+        return stored_value if hidden else new_extreme
+
+    return MeasurementBucket(
+        start_ts=stored.start_ts,
+        mean=mean,
+        min=pick([b.min for b in siblings], [b.min for b in earlier], stored.min, True),
+        max=pick([b.max for b in siblings], [b.max for b in earlier], stored.max, False),
+    )
+
+
 def bucket_start(ts: float, width: float) -> float:
     """The start of the bucket of `width` seconds that contains `ts`."""
     return (ts // width) * width
@@ -241,6 +295,20 @@ def _increase(state: float | None, previous: float | None, total_increasing: boo
     return state if is_reset(state, previous, total_increasing) else state - previous
 
 
+def reading_increase(values: list[float], total_increasing: bool = True) -> float:
+    """What a run of consecutive readings adds to a running total.
+
+    Home Assistant moves the total once per reading, not once per bucket, so a reading
+    that is not the last in its bucket still counts: a spike adds its rise, and the
+    reading after it is then a reset that adds its whole value. `values` starts with the
+    reading carried in from before the bucket.
+    """
+    return sum(
+        _increase(state, previous, total_increasing)
+        for previous, state in itertools.pairwise(values)
+    )
+
+
 def shift_totals(
     rows: list[CounterBucket],
     states: list[float | None],
@@ -249,14 +317,21 @@ def shift_totals(
     previous_total: float | None = None,
     total_increasing: bool = True,
     copied: dict[float, CounterBucket] | None = None,
+    steps: list[tuple[float, float] | None] | None = None,
 ) -> list[CounterBucket]:
     """Apply a correction to consecutive running totals, changing only its own part.
 
     `rows` are as stored; `states` their readings after the correction. An
     affected row (the corrected one and the one after it) has its increase
-    worked out again from the readings. Every other row keeps the increase it
-    was stored with, whatever the readings suggest: that is where Home
-    Assistant's own reset handling and any adjustment to a total live.
+    worked out again. Every other row keeps the increase it was stored with,
+    whatever the readings suggest: that is where Home Assistant's own reset
+    handling and any adjustment to a total live.
+
+    `steps` gives, for an affected row, the increase its readings make now and
+    the one they made before the correction (see `reading_increase`). The row
+    was stored with the old one plus whatever an adjustment added to it, so
+    the new row is the new increase plus that remainder. Without steps the
+    increase is worked out from the row's last reading alone.
 
     `previous` is the stored row before the first, and `previous_total` its
     total if that has already been rewritten. `copied` holds rows taken over
@@ -267,17 +342,28 @@ def shift_totals(
     stored_before = previous.sum if previous else None
     new_before = stored_before if previous_total is None else previous_total
 
-    for row, state, recalculate in zip(rows, states, affected, strict=True):
+    for index, (row, state, recalculate) in enumerate(zip(rows, states, affected, strict=True)):
         source = (copied or {}).get(row.start_ts)
         if source is not None:
             bucket = CounterBucket(row.start_ts, source.state, source.sum)
         elif new_before is None or stored_before is None:
-            # The first row there is: its total is the zero point, which a
-            # correction puts back to zero.
-            bucket = CounterBucket(row.start_ts, state, 0.0 if recalculate else row.sum or 0.0)
+            # The first row there is: its total starts at zero with its first reading, and
+            # every later reading in it adds to that. With steps, whatever an adjustment
+            # put on top of what its readings explain stays.
+            counted = steps[index] if steps is not None else None
+            if recalculate and counted is not None and row.sum is not None:
+                total = counted[0] + (row.sum - counted[1])
+            else:
+                total = 0.0 if recalculate else row.sum or 0.0
+            bucket = CounterBucket(row.start_ts, state, total)
         else:
             if recalculate or row.sum is None:
-                step = _increase(state, state_before, total_increasing)
+                counted = steps[index] if steps is not None else None
+                if counted is not None and row.sum is not None:
+                    new_step, old_step = counted
+                    step = new_step + (row.sum - stored_before - old_step)
+                else:
+                    step = _increase(state, state_before, total_increasing)
             else:
                 step = row.sum - stored_before
             bucket = CounterBucket(row.start_ts, state, new_before + step)

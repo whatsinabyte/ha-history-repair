@@ -79,6 +79,11 @@ class IngressMiddleware:
 
     def __call__(self, environ: dict[str, Any], start_response: Any) -> Iterable[bytes]:
         ingress_path = environ.get("HTTP_X_INGRESS_PATH")
+        # Only Supervisor sets this, and always to an absolute path on this host.
+        # Anything else ("//other.example", "http://...") would turn the redirects
+        # the app builds into links to another site.
+        if ingress_path and (not ingress_path.startswith("/") or ingress_path.startswith("//")):
+            ingress_path = None
         if ingress_path:
             environ["SCRIPT_NAME"] = ingress_path
             path = environ.get("PATH_INFO", "")
@@ -136,6 +141,17 @@ ADJUST_WAIT_SECONDS = 0.25
 MAX_RESTORE = 500
 
 
+class ScanBusy(Exception):
+    """The first scan is still running and enough requests are already waiting for it."""
+
+
+# Requests that may queue behind a scan. The server runs four threads, and a scan of a
+# large database takes a while; if every thread waited, nothing else (the page assets,
+# Supervisor's health check) could be answered and the watchdog would restart the add-on
+# in the middle of the scan.
+MAX_REQUESTS_WAITING_FOR_A_SCAN = 2
+
+
 class ScanCache:
     """Remembers the problem scan, which reads every sensor's statistics.
 
@@ -150,26 +166,44 @@ class ScanCache:
         self._scan = scan
         self._seconds = seconds
         self._lock = threading.Lock()
+        self._waiting = 0
+        self._waiting_lock = threading.Lock()
         # days -> (when scanned, what was found, entities changed since)
         self._results: dict[int, tuple[float, list[Problem], set[str]]] = {}
         # days -> entities changed while its replacement is being made
         self._refreshing: dict[int, set[str]] = {}
 
     def get(self, days: int) -> list[Problem]:
-        # Held while scanning, so requests arriving together share one scan.
-        with self._lock:
-            cached = self._results.get(days)
-            if cached is None:
-                cached = (time.monotonic(), self._scan(days, None), set())
-            elif time.monotonic() - cached[0] >= self._seconds and days not in self._refreshing:
-                self._refreshing[days] = set()
-                threading.Thread(target=self._refresh, args=(days,), daemon=True).start()
-            scanned_at, found, changed = cached
-            for entity_id in changed:
-                others = [p for p in found if p.entity_id != entity_id]
-                found = rank_problems(others + self._scan(days, entity_id))
-            self._results[days] = (scanned_at, found, set())
-            return found
+        # Held while scanning, so requests arriving together share one scan, but only a
+        # few may wait for it; the others are told to come back.
+        if not self._lock.acquire(blocking=False):
+            with self._waiting_lock:
+                if self._waiting >= MAX_REQUESTS_WAITING_FOR_A_SCAN:
+                    raise ScanBusy("The sensors are being scanned. Try again in a minute.")
+                self._waiting += 1
+            try:
+                self._lock.acquire()
+            finally:
+                with self._waiting_lock:
+                    self._waiting -= 1
+        try:
+            return self._get_locked(days)
+        finally:
+            self._lock.release()
+
+    def _get_locked(self, days: int) -> list[Problem]:
+        cached = self._results.get(days)
+        if cached is None:
+            cached = (time.monotonic(), self._scan(days, None), set())
+        elif time.monotonic() - cached[0] >= self._seconds and days not in self._refreshing:
+            self._refreshing[days] = set()
+            threading.Thread(target=self._refresh, args=(days,), daemon=True).start()
+        scanned_at, found, changed = cached
+        for entity_id in changed:
+            others = [p for p in found if p.entity_id != entity_id]
+            found = rank_problems(others + self._scan(days, entity_id))
+        self._results[days] = (scanned_at, found, set())
+        return found
 
     def _refresh(self, days: int) -> None:
         try:
@@ -192,17 +226,87 @@ class ScanCache:
                 entities.add(entity_id)
 
 
+MAX_USER_NAME_LENGTH = 255
+_DATABASE_REFUSED = (
+    "The database could not be reached or did not accept the request. "
+    "The add-on log has the details."
+)
+
+
 def current_user() -> str:
     """The Home Assistant user behind the Ingress request.
 
     Supervisor sets these headers for authenticated Ingress traffic; the
     fallback covers direct access during development.
     """
-    return (
+    name = (
         request.headers.get("X-Remote-User-Display-Name")
         or request.headers.get("X-Remote-User-Name")
         or "unknown"
     )
+    # created_by is a 255-character column; a longer name would make the audit
+    # insert fail on MariaDB and PostgreSQL.
+    return name[:MAX_USER_NAME_LENGTH]
+
+
+def json_object() -> dict[str, Any]:
+    """The request's JSON body, which must be an object (an empty body is {})."""
+    body = request.get_json(silent=True)
+    if body is None:
+        return {}
+    if not isinstance(body, dict):
+        raise ValidationError("The request body must be a JSON object.")
+    return body
+
+
+def text_field(body: dict[str, Any], field: str) -> str:
+    """A required string field."""
+    value = body.get(field)
+    if not isinstance(value, str) or not value:
+        raise ValidationError(f"Missing required field: {field}")
+    return value
+
+
+def number_field(value: Any, field: str) -> float:
+    """A finite number, from a JSON number or a numeric string."""
+    if isinstance(value, bool):
+        raise ValidationError(f"{field} must be a number.")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValidationError(f"{field} must be a number.") from None
+    if not math.isfinite(number):
+        raise ValidationError(f"{field} must be a finite number.")
+    return number
+
+
+def query_number(name: str, default: float | None = None) -> float | None:
+    """A finite number from the query string, or the default when it is absent."""
+    value = request.args.get(name, type=float)
+    if value is None:
+        return default
+    if not math.isfinite(value):
+        raise ValidationError(f"{name} must be a finite number.")
+    return value
+
+
+def scan_days(body: dict[str, Any]) -> int:
+    """The number of days to scan, from a request body, kept within the limits."""
+    raw = body.get("days") or DEFAULT_SCAN_DAYS
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        raise ValidationError("days must be a whole number.")
+    try:
+        days = int(raw)
+    except (ValueError, OverflowError):
+        raise ValidationError("days must be a whole number.") from None
+    return min(max(days, 1), MAX_SCAN_DAYS)
+
+
+def csv_text(value: Any) -> Any:
+    """A text cell that a spreadsheet would read as a formula is made plain text."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
 
 
 def build_adapter(config: AppConfig) -> DatabaseAdapter:
@@ -254,6 +358,22 @@ def create_app(
     def _inject_time_format() -> dict[str, str]:
         return {"time_format": config.time_format}
 
+    # A form posted from another site arrives with one of these content types, which
+    # a page cannot send with fetch() and a JSON body. Every request this app's own
+    # pages make is JSON or has no body, so the others are refused.
+    _FORM_TYPES = ("application/x-www-form-urlencoded", "multipart/form-data", "text/plain")
+
+    @app.before_request
+    def _refuse_cross_site_posts() -> None:
+        if request.method not in ("POST", "DELETE", "PUT", "PATCH"):
+            return
+        # A request another site makes through the reader's browser: a form, or a
+        # fetch() with no content type, which needs no preflight. The browser says so.
+        if request.headers.get("Sec-Fetch-Site") == "cross-site":
+            raise ValidationError("This request came from another site.")
+        if request.mimetype in _FORM_TYPES:
+            raise ValidationError("Requests must be sent as JSON.")
+
     # -- error handling ----------------------------------------------------
 
     @app.errorhandler(ValidationError)
@@ -268,6 +388,12 @@ def create_app(
     def _on_lock_timeout(err: LockTimeout) -> tuple[Response, int]:
         return jsonify(error=str(err), kind="lock_timeout"), 503
 
+    @app.errorhandler(ScanBusy)
+    def _on_scan_busy(err: ScanBusy) -> tuple[Response, int]:
+        response = jsonify(error=str(err), kind="scanning")
+        response.headers["Retry-After"] = "30"
+        return response, 503
+
     @app.errorhandler(NotFound)
     def _on_not_found(err: NotFound) -> tuple[Response, int]:
         return jsonify(error=str(err), kind="not_found"), 404
@@ -278,12 +404,14 @@ def create_app(
 
     @app.errorhandler(ConnectionFailed)
     def _on_connection_failed(err: ConnectionFailed) -> tuple[Response, int]:
-        return jsonify(error=str(err), kind="connection"), 503
+        # The driver's own text can name the host and user, so it goes to the log.
+        _LOGGER.warning("Database request failed: %s", err)
+        return jsonify(error=_DATABASE_REFUSED, kind="connection"), 503
 
     @app.errorhandler(AdapterError)
     def _on_adapter_error(err: AdapterError) -> tuple[Response, int]:
         _LOGGER.exception("Adapter error")
-        return jsonify(error=str(err), kind="database"), 500
+        return jsonify(error=_DATABASE_REFUSED, kind="database"), 500
 
     # -- pages -------------------------------------------------------------
 
@@ -408,8 +536,8 @@ def create_app(
     @app.post("/api/accepted-levels")
     def api_accept_level() -> tuple[Response, int]:
         """ "Not a problem": take this problem's level as ordinary for its sensor."""
-        body = request.get_json(silent=True) or {}
-        days = min(max(int(body.get("days") or DEFAULT_SCAN_DAYS), 1), MAX_SCAN_DAYS)
+        body = json_object()
+        days = scan_days(body)
         found = next(
             (
                 p
@@ -442,7 +570,7 @@ def create_app(
 
     @app.post("/api/onboarding")
     def api_onboarding() -> Any:
-        body = request.get_json(silent=True) or {}
+        body = json_object()
         if not body.get("backup_acknowledged"):
             raise ValidationError("Please confirm that you have a backup before continuing.")
         report = db.check_health()
@@ -466,7 +594,7 @@ def create_app(
     @app.get("/api/entities")
     def api_entities() -> Response:
         search = request.args.get("search") or None
-        limit = min(request.args.get("limit", default=100, type=int), MAX_PAGE_SIZE)
+        limit = min(max(request.args.get("limit", default=100, type=int), 1), MAX_PAGE_SIZE)
         offset = max(request.args.get("offset", default=0, type=int), 0)
 
         # A display ordering and a browse filter, not correctness-critical
@@ -505,11 +633,13 @@ def create_app(
 
     @app.get("/api/entities/<path:entity_id>/states")
     def api_states(entity_id: str) -> Response:
-        end_ts = request.args.get("end", default=time.time(), type=float)
-        start_ts = request.args.get("start", default=end_ts - DEFAULT_RANGE_SECONDS, type=float)
+        end_ts = query_number("end", time.time()) or 0.0
+        start_ts = query_number("start", end_ts - DEFAULT_RANGE_SECONDS) or 0.0
         if start_ts >= end_ts:
             raise ValidationError("The start of the range must come before its end.")
-        threshold = request.args.get("threshold", default=DEFAULT_THRESHOLD, type=float)
+        threshold = query_number("threshold", DEFAULT_THRESHOLD)
+        if threshold is None:
+            threshold = DEFAULT_THRESHOLD
 
         entity = db.get_entity(entity_id)
         series = db.fetch_states(entity_id, start_ts, end_ts, limit=MAX_GRAPH_READINGS, newest=True)
@@ -570,8 +700,8 @@ def create_app(
         The problem scan judges these, and the readings graph cannot show them:
         a total can jump where every reading is right.
         """
-        end_ts = request.args.get("end", default=time.time(), type=float)
-        start_ts = request.args.get("start", default=end_ts - DEFAULT_RANGE_SECONDS, type=float)
+        end_ts = query_number("end", time.time()) or 0.0
+        start_ts = query_number("start", end_ts - DEFAULT_RANGE_SECONDS) or 0.0
         metadata = db.get_statistics_metadata(entity_id)
         if metadata is None or not metadata.has_sum:
             return jsonify(changes=[], unit=None)
@@ -615,15 +745,15 @@ def create_app(
     def api_adjust_total(entity_id: str) -> tuple[Response, int]:
         if not state.onboarding_complete:
             raise ValidationError("Please complete onboarding first.")
-        body = request.get_json(silent=True) or {}
+        body = json_object()
         client = require_home_assistant()
         metadata = db.get_statistics_metadata(entity_id)
         if metadata is None or not metadata.has_sum:
             raise ValidationError("This sensor has no running total.")
         try:
-            hour_ts = float(body["ts"])
-            expected = float(body["expected_change"])
-        except (KeyError, TypeError, ValueError) as err:
+            hour_ts = number_field(body["ts"], "ts")
+            expected = number_field(body["expected_change"], "expected_change")
+        except KeyError as err:
             raise ValidationError("ts and expected_change are required.") from err
         new_change = float(hr_corrections.validate_new_value(body.get("new_change")))
         if body.get("acknowledged") is not True:
@@ -788,14 +918,14 @@ def create_app(
     def api_create_correction() -> tuple[Response, int]:
         if not state.onboarding_complete:
             raise ValidationError("Please complete onboarding first.")
-        body = request.get_json(silent=True) or {}
+        body = json_object()
         for field in ("entity_id", "state_id", "new_value"):
             if body.get(field) in (None, ""):
                 raise ValidationError(f"Missing required field: {field}")
 
         correction = hr_corrections.apply(
             db,
-            entity_id=body["entity_id"],
+            entity_id=text_field(body, "entity_id"),
             state_id=body["state_id"],
             expected_original=body.get("expected_original"),
             new_value=body["new_value"],
@@ -825,7 +955,7 @@ def create_app(
 
     @app.post("/api/corrections/restore")
     def api_restore_corrections() -> Response:
-        ids = (request.get_json(silent=True) or {}).get("ids")
+        ids = json_object().get("ids")
         if (
             not isinstance(ids, list)
             or not 0 < len(ids) <= MAX_RESTORE
@@ -892,20 +1022,20 @@ def create_app(
             writer.writerow(
                 [
                     c.id,
-                    c.entity_id,
+                    csv_text(c.entity_id),
                     c.sensor_type.value,
                     c.state_id,
                     _csv_timestamp(c.state_ts),
                     c.original_value,
                     c.corrected_value,
                     c.quality.value,
-                    c.note,
+                    csv_text(c.note),
                     _csv_timestamp(c.created_at),
-                    c.created_by,
+                    csv_text(c.created_by),
                     _csv_timestamp(c.restored_at),
-                    c.restored_by,
+                    csv_text(c.restored_by),
                     _csv_timestamp(c.dismissed_at),
-                    c.dismissed_by,
+                    csv_text(c.dismissed_by),
                     c.stats_corrected,
                 ]
             )
@@ -924,8 +1054,8 @@ def create_app(
         Read-only: nothing here is written, so the browser can call it freely
         while the user is still adjusting their selection.
         """
-        start_ts = request.args.get("start", type=float)
-        end_ts = request.args.get("end", type=float)
+        start_ts = query_number("start")
+        end_ts = query_number("end")
         if start_ts is None or end_ts is None:
             raise ValidationError("start and end are required.")
         if start_ts >= end_ts:
@@ -937,7 +1067,7 @@ def create_app(
     def api_bulk_correction(entity_id: str) -> tuple[Response, int]:
         if not state.onboarding_complete:
             raise ValidationError("Please complete onboarding first.")
-        body = request.get_json(silent=True) or {}
+        body = json_object()
         for field in ("start", "end", "strategy"):
             if body.get(field) in (None, ""):
                 raise ValidationError(f"Missing required field: {field}")
@@ -945,9 +1075,9 @@ def create_app(
         result = hr_corrections.apply_bulk(
             db,
             entity_id=entity_id,
-            start_ts=float(body["start"]),
-            end_ts=float(body["end"]),
-            strategy=body["strategy"],
+            start_ts=number_field(body["start"], "start"),
+            end_ts=number_field(body["end"], "end"),
+            strategy=text_field(body, "strategy"),
             value=body.get("value"),
             quality=body.get("quality"),
             note=body.get("note"),

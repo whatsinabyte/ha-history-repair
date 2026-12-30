@@ -168,7 +168,7 @@ buttons, and the suspects slider and full scale behind **⚙**. Reason and note 
 
 **Correct the point.** Use **Fix**, or click any reading on the graph, suspect or not. The panel shows when it
 was recorded and what it currently reads. Enter the right value (a decimal comma is
-fine; it is saved as a point), pick why the
+fine; it is saved as a point; digits, a sign, a point and an exponent only, up to 1e15), pick why the
 original was wrong, and add a note if you like:
 
 | Reason | Use when |
@@ -360,7 +360,7 @@ problem, or tap another bar in the graph of the change per hour, type what that
 hour should have added, and choose **Adjust this total**. Home Assistant makes
 the change, to that hour and every later total, so this needs its API. Undo it
 under **Total adjustments** on the Corrections page. A later correction of a
-reading keeps it: only the corrected slot and the next are worked out again.
+reading keeps it: only the corrected slot, the slots its reading was held for, and the next are worked out again.
 
 **Undoing a counter correction** puts the original reading back and
 recalculates the running total again from there, rather than replaying

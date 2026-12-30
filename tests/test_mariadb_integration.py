@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import os
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -32,9 +33,16 @@ from pymysql.cursors import DictCursor
 
 import hr_corrections
 from hr_config import DatabaseConfig
-from hr_db import ConcurrentModification, InvalidRange, NotFound
+from hr_db import (
+    ConcurrentModification,
+    ConnectionFailed,
+    InvalidRange,
+    LockTimeout,
+    NotFound,
+)
 from hr_mariadb import MariaDBAdapter
 from hr_models import Quality, SensorType
+from sparse_scenarios import SCENARIOS, Rig
 
 TEMPERATURE = "sensor.living_room_temperature"
 ENERGY = "sensor.energy_total"
@@ -391,10 +399,43 @@ class TestEntityBrowser:
         assert entity.last_value is not None
         assert entity.last_updated_ts is not None
 
+    @pytest.mark.parametrize("term", ["ENERGY", "Energy", "eNeRgY"])
+    def test_search_ignores_case(self, db: MariaDBAdapter, term: str) -> None:
+        # states_meta.entity_id is a binary collation on Home Assistant's schema.
+        assert [e.entity_id for e in db.list_entities(search=term)] == [ENERGY]
+        assert db.count_entities(search=term) == 1
+
     def test_search_narrows_the_list(self, db: MariaDBAdapter) -> None:
         found = db.list_entities(search="energy")
         assert [e.entity_id for e in found] == [ENERGY]
         assert db.count_entities(search="energy") == 1
+
+    @pytest.mark.parametrize(
+        ("sort", "sort_dir"),
+        [
+            ("corrections", "asc"),
+            ("corrections", "desc"),
+            ("last_updated", "asc"),
+            ("last_updated", "desc"),
+        ],
+    )
+    def test_equal_sort_keys_are_ordered_by_entity_id_so_paging_is_stable(
+        self, db: MariaDBAdapter, sort: str, sort_dir: str
+    ) -> None:
+        whole = db.list_entities(sort=sort, sort_dir=sort_dir, limit=100)
+        paged: list[str] = []
+        for offset in range(0, len(whole), 2):
+            page = db.list_entities(sort=sort, sort_dir=sort_dir, limit=2, offset=offset)
+            paged.extend(e.entity_id for e in page)
+        assert paged == [e.entity_id for e in whole]
+        key = (
+            (lambda e: e.correction_count)
+            if sort == "corrections"
+            else (lambda e: e.last_updated_ts)
+        )
+        for before, after in itertools.pairwise(whole):
+            if key(before) == key(after):
+                assert before.entity_id < after.entity_id
 
     def test_search_wildcards_are_escaped(self, db: MariaDBAdapter) -> None:
         # A literal % must not turn the filter into a match-all.
@@ -533,7 +574,88 @@ class TestFetchStates:
         assert len(db.fetch_states(TEMPERATURE, 0, entity.last_updated_ts + 1, limit=7).points) == 7
 
 
+class TestServerErrors:
+    @pytest.mark.parametrize("code", [1205, 1213])
+    @pytest.mark.parametrize("kind", ["read", "write"])
+    def test_lock_errors_are_a_lock_timeout(self, db: MariaDBAdapter, code: int, kind: str) -> None:
+        manager = db._cursor if kind == "read" else db._transaction
+        with pytest.raises(LockTimeout), manager():
+            raise pymysql.err.OperationalError(code, "locked")
+
+    @pytest.mark.parametrize("kind", ["read", "write"])
+    def test_a_changed_row_error_is_a_concurrent_modification(
+        self, db: MariaDBAdapter, kind: str
+    ) -> None:
+        # Error 1020, "record has changed since last read", under snapshot isolation.
+        manager = db._cursor if kind == "read" else db._transaction
+        with pytest.raises(ConcurrentModification, match="Reload"), manager():
+            raise pymysql.err.OperationalError(1020, "Record has changed since last read")
+
+    @pytest.mark.parametrize("code", [2006, 2013])
+    @pytest.mark.parametrize("kind", ["read", "write"])
+    def test_a_lost_connection_is_a_connection_failure(
+        self, db: MariaDBAdapter, code: int, kind: str
+    ) -> None:
+        manager = db._cursor if kind == "read" else db._transaction
+        with pytest.raises(ConnectionFailed), manager():
+            raise pymysql.err.OperationalError(code, "gone away")
+
+    def test_a_connection_that_dies_inside_a_write_is_still_a_connection_failure(
+        self, db: MariaDBAdapter
+    ) -> None:
+        # The rollback on a dead connection raises its own error, which used to replace
+        # the one that said what happened.
+        with pytest.raises(ConnectionFailed), db._transaction() as cur:
+            cur.connection.close()
+            raise pymysql.err.OperationalError(2013, "Lost connection during query")
+
+    def test_any_other_operational_error_passes_through(self, db: MariaDBAdapter) -> None:
+        with pytest.raises(pymysql.err.OperationalError), db._cursor():
+            raise pymysql.err.OperationalError(1045, "access denied")
+
+
 class TestApplyCorrection:
+    def test_the_creation_time_is_utc_whatever_the_server_time_zone(
+        self, db: MariaDBAdapter, config: DatabaseConfig
+    ) -> None:
+        # restored_at and dismissed_at are written with UTC_TIMESTAMP(); the column's
+        # own default is the server's local time, which would make the three disagree.
+        state_id, original = _first_state_id(db, TEMPERATURE)
+        try:
+            admin = pymysql.connect(
+                host=config.host, port=config.port, user="root", password="root", autocommit=True
+            )
+        except pymysql.err.OperationalError:
+            pytest.skip("needs the CI container's root login to change the server time zone")
+        try:
+            with admin.cursor() as cur:
+                cur.execute("SET GLOBAL time_zone = '+05:00'")
+            correction = db.apply_correction(
+                entity_id=TEMPERATURE,
+                state_id=state_id,
+                expected_original=original,
+                new_value=original,
+                quality=Quality.UNCERTAIN,
+                note=None,
+                created_by="pytest",
+            )
+            checker = _raw_connection(config)
+            try:
+                with checker.cursor() as cur:
+                    cur.execute(
+                        "SELECT ABS(TIMESTAMPDIFF(SECOND, created_at, UTC_TIMESTAMP())) AS gap "
+                        "FROM state_corrections WHERE id = %s",
+                        (correction.id,),
+                    )
+                    gap = cur.fetchone()["gap"]
+            finally:
+                checker.close()
+        finally:
+            with admin.cursor() as cur:
+                cur.execute("SET GLOBAL time_zone = 'SYSTEM'")
+            admin.close()
+        assert gap < 120
+
     def test_correcting_a_value_to_itself_still_succeeds(self, db: MariaDBAdapter) -> None:
         # MySQL's UPDATE reports rows *changed*, not rows *matched*, unless
         # the connection sets CLIENT.FOUND_ROWS — without it, "corrected" to
@@ -1563,7 +1685,10 @@ class TestCounterCascade:
             hourly = db.fetch_statistics(stats_metadata_id, hour1, hour1 + HOURLY_SECONDS)
             assert len(hourly) == 1
             assert hourly[0].state is not None
-            assert float(hourly[0].sum) == pytest.approx(0.0)
+            # With no 5-minute rows left and nothing before this hour, the hour is the zero
+            # point and its total is what its readings add, as Home Assistant compiles it:
+            # 150, then 110 (read as a reset: +110), then 120 (+10).
+            assert float(hourly[0].sum) == pytest.approx(120.0)
         finally:
             _delete_bulk_test_entity(config, entity_id)
 
@@ -1738,6 +1863,88 @@ class TestBulkCorrectionIntegration:
         finally:
             _delete_bulk_test_entity(config, entity_id)
 
+    @pytest.mark.parametrize("nearest", ["nan", "inf", "-inf"])
+    def test_interpolation_refuses_an_anchor_that_is_not_a_finite_number(
+        self, db: MariaDBAdapter, config: Any, nearest: str
+    ) -> None:
+        # The nearest reading after the range is not a usable number. Interpolating
+        # from it wrote 'nan' or 'inf' into the history, so there is no anchor at all.
+        entity_id = "sensor.bulk_it_bad_anchor"
+        base = self.BASE
+        readings = [
+            (base, "10.0"),
+            (base + 300, "-999.0"),
+            (base + 600, "-999.0"),
+            (base + 900, "777.0"),
+            (base + 1200, "30.0"),
+        ]
+        _create_bulk_test_entity(config, entity_id, readings)
+        try:
+            # The helper stores floats, which the driver will not send as 'nan'.
+            conn = _raw_connection(config)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE states SET state = %s WHERE last_updated_ts = %s AND metadata_id ="
+                        " (SELECT metadata_id FROM states_meta WHERE entity_id = %s)",
+                        (nearest, base + 900, entity_id),
+                    )
+            finally:
+                conn.close()
+            with pytest.raises(InvalidRange, match="Cannot interpolate"):
+                db.apply_bulk_correction(
+                    entity_id=entity_id,
+                    start_ts=base + 300,
+                    end_ts=base + 900,
+                    strategy="interpolate",
+                    value=None,
+                    quality=Quality.FROZEN,
+                    note=None,
+                    created_by="pytest",
+                )
+            assert not db.bulk_correction_preview(entity_id, base + 300, base + 900).can_interpolate
+            values = [p.value for p in db.fetch_states(entity_id, base + 300, base + 900).points]
+            assert values == ["-999.0", "-999.0"]
+        finally:
+            _delete_bulk_test_entity(config, entity_id)
+
+    def test_two_identical_bulk_corrections_at_once_correct_each_row_once(
+        self, db: MariaDBAdapter, bulk_entity: str
+    ) -> None:
+        # Both see the same rows as correctable; the second must find them already
+        # corrected once the first has committed, not write a second audit row each.
+        barrier = threading.Barrier(3)
+        results: list[Any] = []
+
+        def run() -> None:
+            barrier.wait()
+            try:
+                results.append(
+                    db.apply_bulk_correction(
+                        entity_id=bulk_entity,
+                        start_ts=self.BASE + 300,
+                        end_ts=self.BASE + 1200,
+                        strategy="constant",
+                        value="20.0",
+                        quality=Quality.FROZEN,
+                        note=None,
+                        created_by="pytest",
+                    )
+                )
+            except Exception as err:  # noqa: BLE001 - reported below
+                results.append(err)
+
+        threads = [threading.Thread(target=run) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+
+        assert all(not isinstance(r, Exception) for r in results), results
+        assert sum(r.applied for r in results) == 3
+        active = [c for c in db.list_corrections(entity_id=bulk_entity) if c.restored_at is None]
+        assert len({c.state_id for c in active}) == len(active) == 3
+
     def test_constant_strategy_writes_every_row_through_real_sql(
         self, db: MariaDBAdapter, bulk_entity: str
     ) -> None:
@@ -1761,6 +1968,59 @@ class TestBulkCorrectionIntegration:
         assert by_ts[self.BASE + 900] == "20.0"
         assert by_ts[self.BASE] == "10.0"
         assert by_ts[self.BASE + 1200] == "30.0"
+
+    def test_a_reading_changed_while_the_bulk_waited_is_refused_not_corrected_twice(
+        self, db: MariaDBAdapter, bulk_entity: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Another correction committed between reading the rows and locking them.
+        real = db._bulk_target_rows
+
+        def stale(cur: Any, entity_id: str, start_ts: float, end_ts: float) -> list[dict[str, Any]]:
+            rows = real(cur, entity_id, start_ts, end_ts)
+            rows[1]["state"] = "not what it holds now"
+            return rows
+
+        monkeypatch.setattr(db, "_bulk_target_rows", stale)
+        before = [p.value for p in db.fetch_states(bulk_entity, 0, 2_000_000_000).points]
+        with pytest.raises(ConcurrentModification):
+            db.apply_bulk_correction(
+                entity_id=bulk_entity,
+                start_ts=self.BASE + 150,
+                end_ts=self.BASE + 1050,
+                strategy="constant",
+                value="20.0",
+                quality=Quality.BAD_COMM,
+                note=None,
+                created_by="pytest",
+            )
+        after = [p.value for p in db.fetch_states(bulk_entity, 0, 2_000_000_000).points]
+        assert after == before
+        assert db.list_corrections(entity_id=bulk_entity) == []
+
+    def test_restoring_many_corrections_looks_the_entity_up_once(
+        self, db: MariaDBAdapter, bulk_entity: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        result = db.apply_bulk_correction(
+            entity_id=bulk_entity,
+            start_ts=self.BASE + 150,
+            end_ts=self.BASE + 1050,
+            strategy="constant",
+            value="20.0",
+            quality=Quality.BAD_COMM,
+            note=None,
+            created_by="pytest",
+        )
+        calls: list[str] = []
+        real = db.get_statistics_metadata
+
+        def counting(entity_id: str) -> Any:
+            calls.append(entity_id)
+            return real(entity_id)
+
+        monkeypatch.setattr(db, "get_statistics_metadata", counting)
+        outcome = db.restore_corrections(result.correction_ids, "pytest")
+        assert outcome.restored == 3
+        assert calls == [bulk_entity]
 
     def test_interpolate_strategy_ramps_linearly(
         self, db: MariaDBAdapter, bulk_entity: str
@@ -2321,3 +2581,63 @@ class TestCorrectionKeepsAdjustments:
             assert totals() == pytest.approx(before)
         finally:
             _delete_bulk_test_entity(config, entity_id)
+
+
+class _SparseRig(Rig):
+    """The shared sparse-sensor scenarios, run against this server."""
+
+    def __init__(self, config: DatabaseConfig, adapter: MariaDBAdapter) -> None:
+        super().__init__(f"sensor.sparse_{_RUN_TAG}_{next(_SPARSE_COUNTER)}")
+        self._conn = _raw_connection(config)
+        self._adapter = adapter
+
+    def run(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+        with self._conn.cursor() as cur:
+            cur.execute(sql.replace("?", "%s"), params)
+
+    def fetch(self, sql: str, params: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+        with self._conn.cursor() as cur:
+            cur.execute(sql.replace("?", "%s"), params)
+            return [tuple(row.values()) for row in cur.fetchall()]
+
+    def many(self, sql: str, rows: list[tuple[Any, ...]]) -> None:
+        with self._conn.cursor() as cur:
+            cur.executemany(sql.replace("?", "%s"), rows)
+
+    def adapter(self) -> MariaDBAdapter:
+        return self._adapter
+
+    def cleanup(self) -> None:
+        # The recorder's foreign keys are not what is under test here.
+        self.run("SET FOREIGN_KEY_CHECKS = 0")
+        try:
+            super().cleanup()
+        finally:
+            self.run("SET FOREIGN_KEY_CHECKS = 1")
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+_SPARSE_COUNTER = itertools.count()
+
+
+class TestSparseSensors:
+    """Sensors that report seldom, or several times to a bucket (see sparse_scenarios)."""
+
+    @pytest.fixture
+    def rig(self, config: DatabaseConfig, db: MariaDBAdapter) -> Iterator[_SparseRig]:
+        rig = _SparseRig(config, db)
+        try:
+            yield rig
+        finally:
+            try:
+                rig.cleanup()
+            finally:
+                rig.close()
+
+    @pytest.mark.parametrize("scenario", SCENARIOS, ids=lambda f: f.__name__.removeprefix("check_"))
+    def test_the_statistics_match_what_home_assistant_would_have_stored(
+        self, rig: _SparseRig, scenario: Any
+    ) -> None:
+        scenario(rig)

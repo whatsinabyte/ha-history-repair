@@ -8,10 +8,11 @@ resetting it.
 
 from __future__ import annotations
 
-import json
 import os
 import threading
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
+
+from hr_jsonlog import read_entries, write_entries
 
 LOG_FILENAME = "accepted_levels.json"
 
@@ -36,17 +37,11 @@ class AcceptedLevels:
         self._lock = threading.Lock()
 
     def entries(self) -> dict[str, AcceptedLevel]:
-        try:
-            with open(self._path, encoding="utf-8") as handle:
-                return {e["entity_id"]: AcceptedLevel(**e) for e in json.load(handle)}
-        except FileNotFoundError:
-            return {}
+        built = read_entries(self._path, lambda e: AcceptedLevel(**e))
+        return {e.entity_id: e for e in built}
 
     def _write(self, entries: dict[str, AcceptedLevel]) -> None:
-        tmp = f"{self._path}.tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump([asdict(e) for e in entries.values()], handle, indent=2)
-        os.replace(tmp, self._path)
+        write_entries(self._path, list(entries.values()))
 
     def accept(self, entity_id: str, value: float, when: float, who: str) -> AcceptedLevel:
         """Take this value, and everything between it and zero, as ordinary."""

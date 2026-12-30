@@ -44,9 +44,11 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -77,7 +79,16 @@ from hr_models import (
     StatisticsMetadata,
     StatisticsRow,
 )
-from hr_sql_utils import device_class_of, escape_like, source_of, statistics_value, to_float
+from hr_sql_utils import (
+    device_class_of,
+    effective_sensor_type,
+    escape_like,
+    is_total_increasing,
+    source_of,
+    statistics_value,
+    to_float,
+    window_steps,
+)
 from hr_statistics import (
     HOURLY_SECONDS,
     SHORT_TERM_SECONDS,
@@ -85,6 +96,7 @@ from hr_statistics import (
     MeasurementBucket,
     Reading,
     affected_by,
+    amend_partial_hour,
     bucket_start,
     recompute_short_term,
     shift_totals,
@@ -226,23 +238,37 @@ def _is_lock_error(err: sqlite3.OperationalError) -> bool:
 class SQLiteAdapter(DatabaseAdapter):
     """Talks directly to Home Assistant's home-assistant_v2.db file.
 
-    Unlike MariaDBAdapter, a single connection is held open for the adapter's
-    lifetime rather than one per operation: opening a SQLite file is not free,
-    there is no server to pool connections for, and Home Assistant's own
-    recorder holds its own connection open the same way.
+    Unlike MariaDBAdapter, a connection is kept open rather than opened per
+    operation: opening a SQLite file is not free, there is no server to pool
+    connections for, and Home Assistant's own recorder holds its own connection
+    open the same way. Each thread keeps its own connection, because the app
+    serves requests on several threads from this one adapter, and a single
+    sqlite3 connection shared between threads interleaves their statements:
+    reads failed with API-misuse errors, a write could begin inside another
+    thread's transaction, and a reader could see another thread's uncommitted
+    rows. SQLite's own file locking, with the retry loop in `_transaction`,
+    already serialises writers across connections.
     """
 
     def __init__(self, config: SQLiteConfig) -> None:
         self._config = config
         self._path = config.path
-        self._conn: sqlite3.Connection | None = None
+        self._local = threading.local()
+        # Every connection made with the thread that owns it, so close() can
+        # close them all and a finished thread's connection is closed too.
+        self._connections: list[tuple[threading.Thread, sqlite3.Connection]] = []
+        self._registry_lock = threading.Lock()
+        # Bumped by close(): a thread holding a connection from an earlier
+        # generation opens a new one instead of using a closed one.
+        self._generation = 0
         self._stats_meta_columns: set[str] | None = None
         self._statistics_columns_cache: dict[str, set[str]] = {}
 
     # -- connection ----------------------------------------------------------
 
     def _connection(self) -> sqlite3.Connection:
-        if self._conn is None:
+        held: tuple[int, sqlite3.Connection] | None = getattr(self._local, "held", None)
+        if held is None or held[0] != self._generation:
             # sqlite3.connect() silently creates an empty file at a path that
             # does not exist — there is no server to refuse the connection.
             # A wrong db_path, or an install whose recorder is actually
@@ -277,8 +303,18 @@ class SQLiteAdapter(DatabaseAdapter):
                 conn.row_factory = sqlite3.Row
             except sqlite3.Error as err:
                 raise ConnectionFailed(str(err)) from err
-            self._conn = conn
-        return self._conn
+            with self._registry_lock:
+                alive = []
+                for owner, old in self._connections:
+                    if owner.is_alive():
+                        alive.append((owner, old))
+                    else:
+                        old.close()
+                alive.append((threading.current_thread(), conn))
+                self._connections = alive
+                held = (self._generation, conn)
+            self._local.held = held
+        return held[1]
 
     @contextmanager
     def _cursor(self) -> Iterator[Any]:
@@ -361,14 +397,20 @@ class SQLiteAdapter(DatabaseAdapter):
                 raise LockTimeout(
                     "The recorder is currently holding this database. Please try again."
                 ) from err
-            except Exception:
+            except BaseException:
+                # Also an interrupt or SystemExit in a request thread: this connection is
+                # kept for the thread, and would hold the write lock until the thread died.
                 conn.execute("ROLLBACK")
                 raise
 
     def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        with self._registry_lock:
+            self._generation += 1
+            connections = self._connections
+            self._connections = []
+        for _owner, conn in connections:
+            conn.close()
+        self._local.held = None
 
     # -- startup gates ---------------------------------------------------
 
@@ -522,9 +564,9 @@ class SQLiteAdapter(DatabaseAdapter):
         """
         direction = "DESC" if sort_dir == "desc" else "ASC"
         if sort == "last_updated":
-            return f"(latest_ts IS NULL) ASC, latest_ts {direction}"
+            return f"(latest_ts IS NULL) ASC, latest_ts {direction}, sm.entity_id ASC"
         if sort == "corrections":
-            return f"correction_count {direction}"
+            return f"correction_count {direction}, sm.entity_id ASC"
         return f"sm.entity_id {direction}"
 
     @staticmethod
@@ -848,7 +890,7 @@ class SQLiteAdapter(DatabaseAdapter):
             return self._readings_with(cur, entity_id, start_ts, end_ts)
 
     @staticmethod
-    def _readings_with(cur: Any, entity_id: str, start_ts: float, end_ts: float) -> list[Reading]:
+    def _reading_rows(cur: Any, entity_id: str, start_ts: float, end_ts: float) -> list[Any]:
         """Readings for a window, on a caller-supplied cursor.
 
         Taking the cursor matters: during a correction this has to run inside
@@ -865,12 +907,14 @@ class SQLiteAdapter(DatabaseAdapter):
               LEFT JOIN statistics_meta stm ON stm.statistic_id = sm.entity_id
              WHERE sm.entity_id = ?
                AND s.last_updated_ts < ?
-               AND s.state NOT IN ('unknown', 'unavailable')
              ORDER BY s.last_updated_ts DESC
              LIMIT 1
             """,
             (entity_id, start_ts),
         )
+        # Whatever state came last is what was in effect when the window opened,
+        # as in Home Assistant: after an outage there is no carried-in reading,
+        # and one older than the outage is not reached for.
         rows = list(cur.fetchall())
 
         cur.execute(
@@ -890,14 +934,57 @@ class SQLiteAdapter(DatabaseAdapter):
             (entity_id, start_ts, end_ts),
         )
         rows.extend(cur.fetchall())
+        return rows
 
+    @classmethod
+    def _readings_with(
+        cls, cur: Any, entity_id: str, start_ts: float, end_ts: float
+    ) -> list[Reading]:
+        """The readings of a window as numbers, the one carried in first."""
         readings: list[Reading] = []
-        for row in rows:
+        for row in cls._reading_rows(cur, entity_id, start_ts, end_ts):
             value = statistics_value(row)
             if value is None:
                 continue
             readings.append(Reading(value=value, ts=float(row["last_updated_ts"])))
         return readings
+
+    def _steps(
+        self,
+        cur: Any,
+        entity_id: str,
+        rows: list[StatisticsRow],
+        affected: list[bool],
+        width: float,
+        old_values: dict[float, str] | None,
+        total_increasing: bool,
+        opening: float | None = None,
+    ) -> list[tuple[float, float] | None] | None:
+        """For each affected row, what its readings add to the total now and before.
+
+        `old_values` maps the time of each reading being changed to the state it had.
+        None when the caller has no such record: the rows are then worked out from
+        their last reading alone. `opening` is where the first row's window starts when
+        its chain continues from an hourly anchor.
+        """
+        if old_values is None:
+            return None
+        return [
+            window_steps(
+                self._reading_rows(
+                    cur,
+                    entity_id,
+                    # The first row stands for everything since the anchor, purged or not.
+                    opening if opening is not None and index == 0 else row.start_ts,
+                    row.start_ts + width,
+                ),
+                old_values,
+                total_increasing,
+            )
+            if recalculate
+            else None
+            for index, (row, recalculate) in enumerate(zip(rows, affected, strict=True))
+        ]
 
     def fetch_statistics(
         self,
@@ -1020,21 +1107,52 @@ class SQLiteAdapter(DatabaseAdapter):
         self, cur: Any, entity_id: str, stats_metadata_id: int, state_ts: float
     ) -> tuple[dict[str, Any], dict[str, Any], int]:
         short_start = bucket_start(state_ts, SHORT_TERM_SECONDS)
+        # A reading is in effect until the next state, so the corrected one is
+        # carried into every bucket up to and including the one that next
+        # state falls in. A sensor that reports every few minutes needs two
+        # buckets; one that reports every half hour needs seven.
+        next_ts = self._next_state_ts(cur, entity_id, state_ts)
+        last_start = (
+            bucket_start(next_ts, SHORT_TERM_SECONDS)
+            if next_ts is not None
+            else self._last_short_term_start(cur, stats_metadata_id)
+        )
         affected_starts = [short_start, short_start + SHORT_TERM_SECONDS]
+        while last_start is not None and affected_starts[-1] < last_start:
+            affected_starts.append(affected_starts[-1] + SHORT_TERM_SECONDS)
 
         originals_short: dict[str, Any] = {}
+        before_short: dict[float, MeasurementBucket] = {}
         updated = 0
 
+        # One query for every row there is, not one per bucket: after a long silence
+        # most of the buckets a reading is held into have no row at all.
+        # (From the top of the first hour: an hour's mean is made from all of its buckets.)
+        stored_short: dict[float, StatisticsRow] = {}
+        for r in self._statistics_with(
+            cur,
+            stats_metadata_id,
+            bucket_start(affected_starts[0], HOURLY_SECONDS),
+            bucket_start(affected_starts[-1], HOURLY_SECONDS) + HOURLY_SECONDS,
+            short_term=True,
+        ):
+            stored_short[bucket_start(r.start_ts, SHORT_TERM_SECONDS)] = r
+
         for index, start in enumerate(affected_starts):
-            existing = self._statistics_with(
-                cur, stats_metadata_id, start, start + SHORT_TERM_SECONDS, short_term=True
-            )
-            if not existing:
+            found = stored_short.get(start)
+            if found is None:
                 continue
+            existing = [found]
 
             readings = self._readings_with(cur, entity_id, start, start + SHORT_TERM_SECONDS)
             rebuilt = recompute_short_term(readings, start)
             row = existing[0]
+            before_short[start] = MeasurementBucket(
+                start,
+                None if row.mean is None else float(row.mean),
+                None if row.min is None else float(row.min),
+                None if row.max is None else float(row.max),
+            )
             if index == 0:
                 originals_short = {"mean": row.mean, "min": row.min, "max": row.max}
             cur.execute(
@@ -1042,17 +1160,26 @@ class SQLiteAdapter(DatabaseAdapter):
                 (rebuilt.mean, rebuilt.min, rebuilt.max, row.id),
             )
             updated += cur.rowcount
+            stored_short[start] = replace(row, mean=rebuilt.mean, min=rebuilt.min, max=rebuilt.max)
 
+        # The hours are made from the rows as they now stand, the rebuilt ones included.
+        stored_short_by_hour: dict[float, list[StatisticsRow]] = {}
+        for r in stored_short.values():
+            stored_short_by_hour.setdefault(bucket_start(r.start_ts, HOURLY_SECONDS), []).append(r)
         hours = sorted({bucket_start(s, HOURLY_SECONDS) for s in affected_starts})
         originals_hourly: dict[str, Any] = {}
 
-        for index, hour_start in enumerate(hours):
-            existing_hourly = self._statistics_with(
-                cur, stats_metadata_id, hour_start, hour_start + HOURLY_SECONDS
+        stored_hourly = {
+            bucket_start(r.start_ts, HOURLY_SECONDS): r
+            for r in self._statistics_with(
+                cur, stats_metadata_id, hours[0], hours[-1] + HOURLY_SECONDS
             )
-            if not existing_hourly:
+        }
+
+        for index, hour_start in enumerate(hours):
+            hourly_row = stored_hourly.get(hour_start)
+            if hourly_row is None:
                 continue
-            hourly_row = existing_hourly[0]
             if index == 0:
                 originals_hourly = {
                     "mean": hourly_row.mean,
@@ -1060,8 +1187,8 @@ class SQLiteAdapter(DatabaseAdapter):
                     "max": hourly_row.max,
                 }
 
-            siblings = self._statistics_with(
-                cur, stats_metadata_id, hour_start, hour_start + HOURLY_SECONDS, short_term=True
+            siblings = sorted(
+                stored_short_by_hour.get(hour_start, []), key=lambda row: row.start_ts
             )
             if siblings:
                 buckets = [
@@ -1085,7 +1212,19 @@ class SQLiteAdapter(DatabaseAdapter):
                         buckets.append(recompute_short_term(sub_readings, sub_start))
                     offset += SHORT_TERM_SECONDS
 
-            summary = summarise_hourly(buckets, hour_start)
+            if siblings and self._hour_is_partial(cur, stats_metadata_id, hour_start, buckets):
+                summary = amend_partial_hour(
+                    MeasurementBucket(
+                        hour_start,
+                        None if hourly_row.mean is None else float(hourly_row.mean),
+                        None if hourly_row.min is None else float(hourly_row.min),
+                        None if hourly_row.max is None else float(hourly_row.max),
+                    ),
+                    buckets,
+                    before_short,
+                )
+            else:
+                summary = summarise_hourly(buckets, hour_start)
             cur.execute(
                 "UPDATE statistics SET mean = ?, min = ?, max = ? WHERE id = ?",
                 (summary.mean, summary.min, summary.max, hourly_row.id),
@@ -1101,7 +1240,79 @@ class SQLiteAdapter(DatabaseAdapter):
     ) -> float | None:
         readings = self._readings_with(cur, entity_id, start_ts, end_ts)
         inside = [r for r in readings if r.ts >= start_ts]
-        return inside[-1].value if inside else None
+        if inside:
+            return inside[-1].value
+        # No reading of its own: the one held over from before is what the
+        # bucket ends on.
+        return readings[-1].value if readings else None
+
+    @staticmethod
+    def _next_state_ts(cur: Any, entity_id: str, after_ts: float) -> float | None:
+        """When the entity's next state after `after_ts` was recorded, if there is one."""
+        cur.execute(
+            """
+            SELECT MIN(s.last_updated_ts) AS ts
+              FROM states s
+              JOIN states_meta sm ON sm.metadata_id = s.metadata_id
+             WHERE sm.entity_id = ? AND s.last_updated_ts > ?
+            """,
+            (entity_id, after_ts),
+        )
+        row = cur.fetchone()
+        return None if row is None or row["ts"] is None else float(row["ts"])
+
+    @staticmethod
+    def _is_total_increasing(cur: Any, entity_id: str) -> bool:
+        """Whether a drop in this counter's readings is a meter reset, from its attributes."""
+        cur.execute(
+            """
+            SELECT a.shared_attrs
+              FROM states s
+              JOIN states_meta sm ON sm.metadata_id = s.metadata_id
+              JOIN state_attributes a ON a.attributes_id = s.attributes_id
+             WHERE sm.entity_id = ?
+             ORDER BY s.last_updated_ts DESC
+             LIMIT 1
+            """,
+            (entity_id,),
+        )
+        row = cur.fetchone()
+        return is_total_increasing(None if row is None else row["shared_attrs"])
+
+    @staticmethod
+    def _hour_is_partial(
+        cur: Any, stats_metadata_id: int, hour_start: float, buckets: list[MeasurementBucket]
+    ) -> bool:
+        """Whether the recorder's purge has taken the start of this hour's 5-minute rows.
+
+        True for the oldest hour that still has any, when its first bucket is not at
+        the top of the hour and an earlier hourly row shows the sensor has a past.
+        Its stored row was made from all twelve.
+        """
+        if not buckets or min(b.start_ts for b in buckets) <= hour_start:
+            return False
+        cur.execute(
+            "SELECT MIN(start_ts) AS ts FROM statistics_short_term WHERE metadata_id = ?",
+            (stats_metadata_id,),
+        )
+        row = cur.fetchone()
+        if row is None or row["ts"] is None or float(row["ts"]) < hour_start:
+            return False
+        # A sensor's own first hour is short too, but nothing was purged from it.
+        cur.execute(
+            "SELECT 1 AS found FROM statistics WHERE metadata_id = ? AND start_ts < ? LIMIT 1",
+            (stats_metadata_id, hour_start),
+        )
+        return cur.fetchone() is not None
+
+    @staticmethod
+    def _last_short_term_start(cur: Any, stats_metadata_id: int) -> float | None:
+        cur.execute(
+            "SELECT MAX(start_ts) AS ts FROM statistics_short_term WHERE metadata_id = ?",
+            (stats_metadata_id,),
+        )
+        row = cur.fetchone()
+        return None if row is None or row["ts"] is None else float(row["ts"])
 
     def _statistics_before(
         self, cur: Any, metadata_id: int, ts: float, short_term: bool = False
@@ -1119,6 +1330,33 @@ class SQLiteAdapter(DatabaseAdapter):
         start = float(found["start_ts"])
         return self._statistics_with(cur, metadata_id, start, ts, short_term=short_term)[0]
 
+    @staticmethod
+    def _with_held_rows(
+        dirty: frozenset[float],
+        rows: list[StatisticsRow],
+        width: float,
+        held: tuple[tuple[float, float | None], ...],
+    ) -> frozenset[float]:
+        """`dirty` plus every row a corrected reading is held into.
+
+        A reading is in effect until the next state, so every row from the
+        corrected one up to the one that next state falls in carries it, and
+        the first row after it is the one whose increase is measured from it.
+        `held` pairs each correction's time with when the next state was
+        recorded; None when nothing followed, which holds the reading through
+        every later row.
+        """
+        marked = set(dirty)
+        for corrected, until in held:
+            first = bucket_start(corrected, width)
+            last = None if until is None else bucket_start(until, width)
+            marked.update(
+                row.start_ts
+                for row in rows
+                if row.start_ts >= first and (last is None or row.start_ts <= last)
+            )
+        return frozenset(marked)
+
     def _cascade_table(
         self,
         cur: Any,
@@ -1130,6 +1368,8 @@ class SQLiteAdapter(DatabaseAdapter):
         total_increasing: bool,
         dirty: frozenset[float] = frozenset(),
         stored_anchor: float | None = None,
+        held: tuple[tuple[float, float | None], ...] = (),
+        old_values: dict[float, str] | None = None,
     ) -> tuple[dict[str, Any], int]:
         short_term = table == "statistics_short_term"
 
@@ -1143,12 +1383,15 @@ class SQLiteAdapter(DatabaseAdapter):
         # which nobody disputes. With no earlier 5-minute row (purged), the
         # hour before the first one holds it.
         previous = self._statistics_before(cur, stats_metadata_id, from_ts, short_term=short_term)
+        # Readings made after an hourly anchor, in 5-minute buckets that were purged, still
+        # belong to the first row that survives: its total carries them.
+        opening: float | None = None
         if previous is None and short_term:
-            previous = self._statistics_before(
-                cur, stats_metadata_id, bucket_start(rows[0].start_ts, HOURLY_SECONDS)
-            )
+            opening = bucket_start(rows[0].start_ts, HOURLY_SECONDS)
+            previous = self._statistics_before(cur, stats_metadata_id, opening)
         originals = {"state": rows[0].state, "sum": rows[0].sum}
         dirty = dirty or frozenset({from_ts})
+        dirty = self._with_held_rows(dirty, rows, width, held)
 
         affected = affected_by(
             [row.start_ts for row in rows], dirty, previous.start_ts if previous else None
@@ -1174,6 +1417,9 @@ class SQLiteAdapter(DatabaseAdapter):
             anchor,
             previous.sum if previous else None,
             total_increasing,
+            steps=self._steps(
+                cur, entity_id, rows, affected, width, old_values, total_increasing, opening
+            ),
         )
 
         updates = [
@@ -1194,9 +1440,13 @@ class SQLiteAdapter(DatabaseAdapter):
         until_ts: float,
         dirty_hours: frozenset[float],
         total_increasing: bool,
+        held: tuple[tuple[float, float | None], ...] = (),
+        old_values: dict[float, str] | None = None,
+        stored_anchor: float | None = None,
     ) -> list[tuple[Any, Any, int]]:
         """(state, sum, id) for the hourly rows from `from_ts` to `until_ts`."""
         rows = self._statistics_with(cur, stats_metadata_id, from_ts, until_ts)
+        dirty_hours = self._with_held_rows(dirty_hours, rows, HOURLY_SECONDS, held)
         short_term = self._statistics_with(
             cur, stats_metadata_id, from_ts, until_ts, short_term=True
         )
@@ -1224,9 +1474,28 @@ class SQLiteAdapter(DatabaseAdapter):
             [CounterBucket(row.start_ts, row.state, row.sum) for row in rows],
             states,
             affected,
-            CounterBucket(previous.start_ts, previous.state, previous.sum) if previous else None,
+            CounterBucket(
+                previous.start_ts,
+                previous.state,
+                previous.sum if stored_anchor is None else stored_anchor,
+            )
+            if previous
+            else None,
+            previous.sum if previous else None,
             total_increasing=total_increasing,
             copied=last_of_hour,
+            steps=self._steps(
+                cur,
+                entity_id,
+                rows,
+                [
+                    a and row.start_ts not in last_of_hour
+                    for row, a in zip(rows, affected, strict=True)
+                ],
+                HOURLY_SECONDS,
+                old_values,
+                total_increasing,
+            ),
         )
         return [(b.state, b.sum, row.id) for b, row in zip(rebuilt, rows, strict=True)]
 
@@ -1236,13 +1505,22 @@ class SQLiteAdapter(DatabaseAdapter):
         entity_id: str,
         stats_metadata_id: int,
         state_ts: float,
-        total_increasing: bool = True,
+        total_increasing: bool | None = None,
         also: frozenset[float] = frozenset(),
+        old_values: dict[float, str] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], int, float | None]:
+        if total_increasing is None:
+            total_increasing = self._is_total_increasing(cur, entity_id)
         short_start = bucket_start(state_ts, SHORT_TERM_SECONDS)
         hour_start = bucket_start(state_ts, HOURLY_SECONDS)
         dirty = also | {short_start}
         dirty_hours = frozenset(bucket_start(ts, HOURLY_SECONDS) for ts in dirty)
+        # Where each corrected reading stops being the one in effect.
+        held = tuple(
+            (when, self._next_state_ts(cur, entity_id, after))
+            for when, after in [(short_start, state_ts)]
+            + [(start, start + SHORT_TERM_SECONDS - 0.001) for start in sorted(also)]
+        )
 
         # Read before anything is rewritten: these go in the audit record.
         hourly = self._statistics_with(cur, stats_metadata_id, hour_start, 2_000_000_000)
@@ -1250,6 +1528,7 @@ class SQLiteAdapter(DatabaseAdapter):
         # A correction older than the 5-minute history: the hourly totals up
         # to where that history starts come first, for it to continue from.
         stored_anchor: float | None = None
+        hourly_from = hour_start
         if self._statistics_before(cur, stats_metadata_id, short_start, short_term=True) is None:
             first = self._statistics_with(
                 cur, stats_metadata_id, short_start, 2_000_000_000, short_term=True
@@ -1258,6 +1537,8 @@ class SQLiteAdapter(DatabaseAdapter):
                 boundary = bucket_start(first[0].start_ts, HOURLY_SECONDS)
                 before = [r for r in hourly if r.start_ts < boundary]
                 stored_anchor = before[-1].sum if before else None
+                # Those hours are done; the rest continue from them.
+                hourly_from = boundary
                 cur.executemany(
                     "UPDATE statistics SET state = ?, sum = ? WHERE id = ?",
                     self._hourly_updates(
@@ -1268,6 +1549,8 @@ class SQLiteAdapter(DatabaseAdapter):
                         boundary,
                         dirty_hours,
                         total_increasing,
+                        held,
+                        old_values,
                     ),
                 )
 
@@ -1281,6 +1564,8 @@ class SQLiteAdapter(DatabaseAdapter):
             total_increasing,
             dirty,
             stored_anchor,
+            held,
+            old_values,
         )
 
         if not hourly:
@@ -1296,10 +1581,13 @@ class SQLiteAdapter(DatabaseAdapter):
             cur,
             entity_id,
             stats_metadata_id,
-            hour_start,
+            hourly_from,
             2_000_000_000,
             dirty_hours,
             total_increasing,
+            held,
+            old_values,
+            stored_anchor,
         )
 
         cur.executemany("UPDATE statistics SET state = ?, sum = ? WHERE id = ?", updates)
@@ -1500,7 +1788,9 @@ class SQLiteAdapter(DatabaseAdapter):
                     originals_hourly,
                     cascade_rows,
                     cascade_delta,
-                ) = self._recompute_counter_statistics(cur, entity_id, stats_metadata.id, ts)
+                ) = self._recompute_counter_statistics(
+                    cur, entity_id, stats_metadata.id, ts, old_values={ts: row["state"]}
+                )
             else:
                 originals_short, originals_hourly, _ = self._recompute_measurement_statistics(
                     cur, entity_id, stats_metadata.id, ts
@@ -1549,6 +1839,7 @@ class SQLiteAdapter(DatabaseAdapter):
     ) -> Correction:
         sensor_type = self.get_entity(entity_id).sensor_type
         stats_metadata = self.get_statistics_metadata(entity_id) if recompute_statistics else None
+        sensor_type = effective_sensor_type(sensor_type, stats_metadata)
 
         with self._transaction() as cur:
             correction_id = self._apply_one_correction(
@@ -1598,13 +1889,15 @@ class SQLiteAdapter(DatabaseAdapter):
 
     def restore_correction(self, correction_id: int, restored_by: str) -> Correction:
         with self._transaction() as cur:
-            counters: dict[str, tuple[int, list[float]]] = {}
+            counters: dict[str, tuple[int, dict[float, str]]] = {}
             self._restore_row(cur, correction_id, restored_by, counters)
             self._rebuild_restored_counters(cur, counters)
         return self.get_correction(correction_id)
 
     def restore_corrections(self, correction_ids: list[int], restored_by: str) -> BulkRestoreResult:
-        counters: dict[str, tuple[int, list[float]]] = {}
+        counters: dict[str, tuple[int, dict[float, str]]] = {}
+        # Each entity's statistics metadata, looked up once however many rows it has.
+        known: dict[str, StatisticsMetadata | None] = {}
         entities: set[str] = set()
         skipped: list[str] = []
         restored = 0
@@ -1613,7 +1906,9 @@ class SQLiteAdapter(DatabaseAdapter):
             # it found them, so they are unwound in the reverse order.
             for correction_id in sorted(set(correction_ids), reverse=True):
                 try:
-                    entities.add(self._restore_row(cur, correction_id, restored_by, counters))
+                    entities.add(
+                        self._restore_row(cur, correction_id, restored_by, counters, known)
+                    )
                     restored += 1
                 except (NotFound, ConcurrentModification) as exc:
                     # Raised before anything is written for this one.
@@ -1622,7 +1917,7 @@ class SQLiteAdapter(DatabaseAdapter):
         return BulkRestoreResult(restored, sorted(entities), skipped)
 
     def _rebuild_restored_counters(
-        self, cur: Any, counters: dict[str, tuple[int, list[float]]]
+        self, cur: Any, counters: dict[str, tuple[int, dict[float, str]]]
     ) -> None:
         """One cascade per counter, from its earliest restored reading."""
         for entity_id, (metadata_id, times) in counters.items():
@@ -1632,6 +1927,7 @@ class SQLiteAdapter(DatabaseAdapter):
                 metadata_id,
                 min(times),
                 also=frozenset(bucket_start(ts, SHORT_TERM_SECONDS) for ts in times),
+                old_values=times,
             )
 
     def _restore_row(
@@ -1639,7 +1935,8 @@ class SQLiteAdapter(DatabaseAdapter):
         cur: Any,
         correction_id: int,
         restored_by: str,
-        counters: dict[str, tuple[int, list[float]]],
+        counters: dict[str, tuple[int, dict[float, str]]],
+        known: dict[str, StatisticsMetadata | None] | None = None,
     ) -> str:
         """Restore one correction; returns its entity. Counter totals are left
         for the caller to rebuild."""
@@ -1681,14 +1978,22 @@ class SQLiteAdapter(DatabaseAdapter):
         )
 
         if correction["stats_corrected"]:
-            metadata = self.get_statistics_metadata(correction["entity_id"])
+            entity = correction["entity_id"]
+            if known is None:
+                metadata = self.get_statistics_metadata(entity)
+            else:
+                if entity not in known:
+                    known[entity] = self.get_statistics_metadata(entity)
+                metadata = known[entity]
             if metadata is not None and metadata.has_sum:
                 # A counter cannot be restored from stored values: the
                 # correction rewrote every later running total. The chain
                 # is rebuilt instead, once all the states it is computed
                 # from are back (_rebuild_restored_counters).
-                _, times = counters.setdefault(correction["entity_id"], (metadata.id, []))
-                times.append(float(correction["state_ts"]))
+                _, times = counters.setdefault(correction["entity_id"], (metadata.id, {}))
+                # Newest first: the first value kept for a row is the one the stored
+                # totals were built from.
+                times.setdefault(float(correction["state_ts"]), correction["corrected_value"])
             elif metadata is not None:
                 self._restore_measurement(cur, correction, metadata.id)
 
@@ -1890,12 +2195,20 @@ class SQLiteAdapter(DatabaseAdapter):
 
         short_term = before(SHORT_TERM_SECONDS, True)
         hourly = before(HOURLY_SECONDS, False)
+        old_values: dict[float, str] = {}
+        for correction_id, ts in corrections:
+            cur.execute(
+                "SELECT orig_state_value FROM state_corrections WHERE id = ?",
+                (correction_id,),
+            )
+            old_values[ts] = cur.fetchone()["orig_state_value"]
         _, _, cascade_rows, delta = self._recompute_counter_statistics(
             cur,
             entity_id,
             stats_metadata_id,
             first_ts,
             also=frozenset(bucket_start(ts, SHORT_TERM_SECONDS) for _, ts in corrections),
+            old_values=old_values,
         )
 
         audit: list[tuple[Any, ...]] = []
@@ -1934,6 +2247,7 @@ class SQLiteAdapter(DatabaseAdapter):
     ) -> BulkCorrectionResult:
         sensor_type = self.get_entity(entity_id).sensor_type
         stats_metadata = self.get_statistics_metadata(entity_id)
+        sensor_type = effective_sensor_type(sensor_type, stats_metadata)
 
         with self._transaction() as cur:
             rows = self._bulk_target_rows(cur, entity_id, start_ts, end_ts)
@@ -1980,7 +2294,10 @@ class SQLiteAdapter(DatabaseAdapter):
                         sensor_type=sensor_type,
                         stats_metadata=stats_metadata,
                         state_id=row["state_id"],
-                        expected_original=None,
+                        # What was read above: a reading changed since (a single correction
+                        # that committed while this waited for the row) is refused, not
+                        # corrected a second time.
+                        expected_original=row["state"],
                         new_value=row_value,
                         quality=quality,
                         note=note,

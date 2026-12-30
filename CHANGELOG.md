@@ -6,6 +6,93 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Correcting an old counter reading whose 5-minute rows were already purged no longer drops the rise made in the purged gap from every later total: the first surviving row now counts the readings since the hourly total it continues from.
+- Restoring several corrections of the same counter reading in one go no longer leaves the later running totals off: the value the totals were built from is now the newest correction's, in all three adapters. A state row id too large for the database is refused with a 400 instead of failing with a 500.
+- An infinite `days` value in a request body is refused with a 400 instead of failing with a 500, and a detection threshold of 0 is used as given instead of being replaced by the default.
+
+Found by bug-hunt reviews of the data layer, the statistics arithmetic and the web layer.
+
+- Correcting a counter spike that was not the last reading in its five-minute bucket (a meter
+  that reports every few seconds) left the total about the size of the spike too high. The
+  total is now rebuilt from every reading, as Home Assistant does, so only a real adjustment
+  to a total is carried over.
+- A sensor's own first hour is no longer treated as one the recorder's purge had cut into.
+- A Home Assistant WebSocket timeout during the handshake is now reported like any other
+  refusal: a saved correction no longer shows as an error, and an adjustment to a total is
+  no longer left in the log without having been applied.
+- Requests from another site (no content type, or marked cross-site by the browser) are
+  refused, not only form posts.
+- The MQTT publisher keeps trying when the broker is not up yet at start-up, and its
+  retained state no longer races with a reconnect.
+- A fresh visit to a sensor opens at the top; only a reload or Back returns to the old place.
+- The overview, the side list and the "Listed:" note try again by themselves while the first
+  scan is still running. Changing the number of days no longer keeps the old list on screen.
+- The Dockerfile image labels name History Repair.
+- A connection that dies in the middle of a MariaDB write is reported as a connection failure
+  again; the rollback on the dead connection used to replace that error with a bare 500.
+- An interrupted write on SQLite no longer leaves the write lock held by that thread.
+- One adjustment-log or accepted-level entry that cannot be read (written by another
+  version, say) no longer hides all the others; the file is kept aside and the rest stay.
+- Restoring many corrections looks each sensor up once, not once per correction (about
+  35 ms each on MariaDB), and a bulk correction refuses a reading that another correction
+  changed while it waited, instead of correcting it a second time.
+- On PostgreSQL with a schema named after the login role, counters were read as unknown
+  and corrected like measurements. The columns are now found where the tables are, and a
+  sensor whose statistics carry a sum always takes the counter path.
+- Correcting a reading that was held through a long silence read the statistics once per
+  five-minute bucket and hour (minutes, with locks held, for a year-long gap); it is now a
+  fixed number of queries.
+- The AppArmor profile now allows the network. It still only logs (complain mode), but it
+  would have cut the app off from its database, Home Assistant and the broker if enforced.
+- Correcting the first reading of a counter's first bucket (or hour, when the five-minute
+  rows are gone) no longer resets that total to zero: it is what its readings add.
+
+- **Sensors that report less often than every five minutes** (Zigbee, slow meters) kept
+  the wrong value in the statistics after a correction. Home Assistant holds a reading
+  in every 5-minute bucket until the next one arrives; only two buckets were rebuilt, so
+  the rest still showed the spike, and for a counter every later total stayed inflated.
+  Every bucket the reading was held for is rebuilt now, in all three databases.
+- A correction next to an **adjusted total** no longer undoes the adjustment, and a
+  bucket that held a genuine meter reset keeps the part before the reset.
+- The oldest hour the recorder has partly purged keeps its stored mean and its extremes
+  when one of its readings is corrected, instead of being rebuilt from the half that is
+  left.
+- A counter of state class `total` (which can fall for real) is no longer treated as
+  having been reset when it drops.
+- The statistics now carry in the last state before a bucket as Home Assistant does,
+  including after an outage, and skip `nan` and `inf` readings. A reading of `nan` made
+  the graph page fail with a server error and its data invalid.
+- A spike on a counter that sits idle (100 up to 5000 and back) is found, and small
+  steps on an idle counter are no longer listed. Atmospheric pressure below 800 hPa,
+  normal at altitude, is no longer called impossible.
+- **SQLite**: each request thread has its own connection. One shared connection could
+  fail a read, or mix a reading in with another request's write.
+- **MariaDB and PostgreSQL**: two identical bulk corrections at once no longer apply
+  every row twice; the entity list keeps its order between pages when sort keys are
+  equal; MariaDB's search ignores case like the others; a correction's creation time is
+  UTC; MariaDB's "record has changed" error and lost connections are reported properly.
+- A corrected value is refused if it is too large for the statistics arithmetic
+  (above 1e15), written with underscores or non-ASCII digits, or addressed by a row
+  number that is not a whole number. A very long user name no longer fails the audit
+  write.
+- A damaged `accepted_levels.json` or `total_adjustments.json` (after a power cut)
+  no longer takes the overview down: it is set aside as `.damaged-<time>` and read as empty. A failure to read the file at all (too many open files, an I/O error) no longer counts as damage and leaves it alone.
+  Both are flushed to disk when written.
+- Start-up no longer fails when Supervisor drops the connection while the add-on asks
+  about MariaDB or MQTT.
+- The `needs_review` MQTT sensor comes back after a broker restart or a network drop,
+  and no longer logs an error every five minutes before onboarding is done.
+- Malformed requests (a body that is not a JSON object, a number that is not one,
+  `nan`) get a clear 400 instead of a server error. Form posts from other sites are
+  refused. The audit CSV no longer lets a note or user name run as a spreadsheet
+  formula. Database error text no longer reaches the browser.
+- Closing a sensor opened from the overview after a correction no longer throws the
+  reader to the top of the page, and a reload or Back on a sensor's page keeps its
+  place. A slow answer for an old sensitivity can no longer overwrite a newer one. While
+  the first scan of a large database runs, only two requests wait for it, so the
+  add-on's health check is still answered.
+
 ### Changed
 
 - CI runs the whole suite against real MariaDB, PostgreSQL, SQLite and MQTT servers, with

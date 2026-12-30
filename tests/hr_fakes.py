@@ -29,6 +29,7 @@ from hr_models import (
     StatisticsMetadata,
     StatisticsRow,
 )
+from hr_sql_utils import to_float
 from hr_statistics import Reading
 
 
@@ -482,20 +483,27 @@ class FakeAdapter(DatabaseAdapter):
     def _interpolation_anchors(
         self, entity_id: str, start_ts: float, end_ts: float
     ) -> tuple[Reading | None, Reading | None]:
-        before: Reading | None = None
-        after: Reading | None = None
-        for owner, ts, value in self.states.values():
-            if owner != entity_id or value is None:
-                continue
-            try:
-                numeric = float(value)
-            except ValueError:
-                continue
-            if ts < start_ts and (before is None or ts > before.ts):
-                before = Reading(value=numeric, ts=ts)
-            elif ts >= end_ts and (after is None or ts < after.ts):
-                after = Reading(value=numeric, ts=ts)
-        return before, after
+        """The nearest reading either side, as the real adapters pick them.
+
+        The nearest state that is not 'unknown' or 'unavailable' is the anchor; if
+        that one is not a finite number there is no anchor, rather than the next
+        numeric one further away.
+        """
+        candidates = [
+            (ts, value)
+            for owner, ts, value in self.states.values()
+            if owner == entity_id and value is not None and value not in ("unknown", "unavailable")
+        ]
+        before = max((c for c in candidates if c[0] < start_ts), default=None)
+        after = min((c for c in candidates if c[0] >= end_ts), default=None)
+
+        def reading(found: tuple[float, str] | None) -> Reading | None:
+            if found is None:
+                return None
+            numeric = to_float(found[1])
+            return None if numeric is None else Reading(value=numeric, ts=found[0])
+
+        return reading(before), reading(after)
 
     def bulk_correction_preview(
         self, entity_id: str, start_ts: float, end_ts: float

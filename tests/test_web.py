@@ -9,6 +9,8 @@ for each.
 
 from __future__ import annotations
 
+import csv
+import io
 import threading
 import time
 from dataclasses import replace
@@ -20,7 +22,7 @@ from hr_fakes import SEED_WINDOW, FakeAdapter
 from hr_ha_api import HomeAssistantApiError
 from hr_models import HealthReport, Quality, SensorTraits, SensorType
 from hr_outliers import Problem, rank_problems
-from hr_web import IngressMiddleware, ScanCache, create_app, current_user, serialise
+from hr_web import IngressMiddleware, ScanBusy, ScanCache, create_app, current_user, serialise
 
 
 class TestOnboardingGate:
@@ -185,6 +187,13 @@ class TestEntityApi:
         flagged = {p["value"] for p in body["points"] if p["is_candidate"]}
         assert flagged == {"-2000.0"}
         assert body["threshold"] == pytest.approx(3.0)
+
+    def test_a_threshold_of_zero_is_honoured(self, client: Any) -> None:
+        body = client.get(
+            f"/api/entities/sensor.living_room_temperature/states"
+            f"?start={SEED_WINDOW[0]}&end={SEED_WINDOW[1]}&threshold=0"
+        ).get_json()
+        assert body["threshold"] == 0
 
     def test_a_high_threshold_flags_nothing(self, client: Any) -> None:
         body = client.get(
@@ -990,6 +999,20 @@ class TestAuthorAttribution:
         )
         assert response.get_json()["correction"]["created_by"] == "Marcel"
 
+    def test_a_very_long_username_is_cut_to_the_audit_column(self, client: Any) -> None:
+        response = client.post(
+            "/api/corrections",
+            json={
+                "entity_id": "sensor.living_room_temperature",
+                "state_id": 2,
+                "expected_original": "-2000.0",
+                "new_value": "20.2",
+            },
+            headers={"X-Remote-User-Display-Name": "M" * 300},
+        )
+        assert response.status_code == 201
+        assert response.get_json()["correction"]["created_by"] == "M" * 255
+
     def test_falls_back_to_unknown_without_ingress_headers(self, client: Any) -> None:
         response = client.post(
             "/api/corrections",
@@ -1244,6 +1267,56 @@ class TestScanCache:
             )
 
         return ScanCache(scan, 600), calls
+
+    def test_requests_beyond_the_first_few_do_not_all_wait_for_a_first_scan(self) -> None:
+        # Four server threads: if each waited, the health check could not be answered.
+        started = threading.Event()
+        release = threading.Event()
+
+        def scan(days: int, entity_id: str | None) -> list[Problem]:
+            started.set()
+            release.wait(timeout=30)
+            return []
+
+        cache = ScanCache(scan, 600)
+        outcomes: list[object] = []
+
+        def request() -> None:
+            try:
+                outcomes.append(cache.get(30))
+            except ScanBusy as err:
+                outcomes.append(err)
+
+        threads = [threading.Thread(target=request) for _ in range(5)]
+        threads[0].start()
+        assert started.wait(timeout=10)
+        for thread in threads[1:]:
+            thread.start()
+        time.sleep(0.5)
+        # Two are queued behind the scan; the other two were turned away at once.
+        busy = [o for o in outcomes if isinstance(o, ScanBusy)]
+        assert len(busy) == 2
+        release.set()
+        for thread in threads:
+            thread.join(timeout=10)
+        assert sum(1 for o in outcomes if o == []) == 3
+
+    def test_a_scan_in_progress_is_reported_as_a_503_with_a_retry_hint(self, client: Any) -> None:
+        app = client.application
+        original = ScanCache.get
+
+        def busy(self: ScanCache, days: int) -> list[Problem]:
+            raise ScanBusy("The sensors are still being scanned for the first time.")
+
+        ScanCache.get = busy  # type: ignore[method-assign]
+        try:
+            response = client.get("/api/problems")
+        finally:
+            ScanCache.get = original  # type: ignore[method-assign]
+        assert response.status_code == 503
+        assert response.get_json()["kind"] == "scanning"
+        assert response.headers["Retry-After"] == "30"
+        assert app is not None
 
     def test_a_second_request_does_not_scan_again(self) -> None:
         cache, calls = self._cache({"sensor.a": 5.0})
@@ -1637,3 +1710,126 @@ class TestAcceptedLevels:
     def test_a_problem_that_is_not_listed_cannot_be_accepted(self, client: Any) -> None:
         response = client.post("/api/accepted-levels", json={"entity_id": "sensor.x", "ts": 1})
         assert response.status_code == 404
+
+
+class TestRequestHandling:
+    """Malformed requests are a 400 with a message, never a bare 500."""
+
+    @pytest.mark.parametrize(
+        ("path", "body"),
+        [
+            ("/api/corrections", [1]),
+            ("/api/corrections", "text"),
+            ("/api/corrections", {"entity_id": ["a"], "state_id": 2, "new_value": "1"}),
+            (
+                "/api/corrections",
+                {
+                    "entity_id": "sensor.living_room_temperature",
+                    "state_id": 2,
+                    "new_value": "1",
+                    "note": 5,
+                },
+            ),
+            ("/api/accepted-levels", {"days": "abc"}),
+            ("/api/accepted-levels", {"days": [1]}),
+            ("/api/accepted-levels", {"days": float("inf")}),
+            ("/api/accepted-levels", [1]),
+            ("/api/corrections/restore", [1]),
+            (
+                "/api/entities/sensor.living_room_temperature/bulk-correction",
+                {"start": "x", "end": 2, "strategy": "constant"},
+            ),
+            (
+                "/api/entities/sensor.living_room_temperature/bulk-correction",
+                {"start": 1, "end": 2, "strategy": ["constant"]},
+            ),
+            (
+                "/api/entities/sensor.living_room_temperature/bulk-correction",
+                {"start": "nan", "end": 2, "strategy": "constant"},
+            ),
+        ],
+    )
+    def test_a_malformed_body_is_a_400(self, client: Any, path: str, body: Any) -> None:
+        response = client.post(path, json=body)
+        assert response.status_code == 400, response.get_data(as_text=True)
+        assert response.get_json()["kind"] == "validation"
+
+    @pytest.mark.parametrize("query", ["end=nan", "end=inf", "start=-inf&end=5", "threshold=nan"])
+    def test_non_finite_numbers_in_the_query_are_refused(self, client: Any, query: str) -> None:
+        response = client.get(f"/api/entities/sensor.living_room_temperature/states?{query}")
+        assert response.status_code == 400
+
+    @pytest.mark.parametrize("limit", ["-1", "0"])
+    def test_a_page_size_below_one_is_raised_to_one(self, client: Any, limit: str) -> None:
+        response = client.get(f"/api/entities?limit={limit}")
+        assert response.status_code == 200
+        assert response.get_json()["limit"] == 1
+
+    @pytest.mark.parametrize(
+        "content_type",
+        ["application/x-www-form-urlencoded", "multipart/form-data; boundary=x", "text/plain"],
+    )
+    def test_a_form_post_is_refused(self, client: Any, content_type: str) -> None:
+        response = client.post("/api/corrections/restore", data="ids=1", content_type=content_type)
+        assert response.status_code == 400
+
+    @pytest.mark.parametrize("method", ["post", "delete"])
+    def test_a_request_the_browser_says_came_from_another_site_is_refused(
+        self, client: Any, method: str
+    ) -> None:
+        # fetch(url, {method: "POST", mode: "no-cors"}) needs no preflight and has no
+        # content type; the browser still marks where it came from.
+        response = getattr(client, method)(
+            "/api/corrections/restore", headers={"Sec-Fetch-Site": "cross-site"}
+        )
+        assert response.status_code == 400
+        same = getattr(client, method)(
+            "/api/corrections/restore", headers={"Sec-Fetch-Site": "same-origin"}
+        )
+        assert same.status_code != 400 or "another site" not in same.get_data(as_text=True)
+
+    def test_a_post_without_a_body_is_still_accepted(self, client: Any) -> None:
+        assert client.post("/api/corrections/1/restore").status_code != 400
+
+    @pytest.mark.parametrize("path", ["//evil.example", "http://evil.example", "no-slash"])
+    def test_an_ingress_path_that_is_not_local_is_ignored(self, client: Any, path: str) -> None:
+        response = client.get("/onboarding-required", headers={"X-Ingress-Path": path})
+        location = response.headers.get("Location", "")
+        assert "evil.example" not in location
+
+    def test_a_database_error_does_not_reach_the_browser(self, client: Any, adapter: Any) -> None:
+        from hr_db import ConnectionFailed
+
+        def broken(*args: Any, **kwargs: Any) -> Any:
+            raise ConnectionFailed("access denied for user 'ha'@'10.0.0.5'")
+
+        adapter.get_entity = broken
+        response = client.get("/api/entities/sensor.living_room_temperature/states")
+        assert response.status_code == 503
+        assert "10.0.0.5" not in response.get_data(as_text=True)
+        assert response.get_json()["kind"] == "connection"
+
+
+class TestCsvFormulas:
+    def test_text_that_a_spreadsheet_would_run_is_made_plain(self, client: Any) -> None:
+        response = client.post(
+            "/api/corrections",
+            json={
+                "entity_id": "sensor.living_room_temperature",
+                "state_id": 2,
+                "expected_original": "-2000.0",
+                "new_value": "20.2",
+                "note": '=HYPERLINK("http://evil","x")',
+            },
+            headers={"X-Remote-User-Display-Name": "@SUM(1+1)"},
+        )
+        assert response.status_code == 201
+        rows = list(
+            csv.reader(
+                io.StringIO(client.get("/api/corrections/export.csv").get_data(as_text=True))
+            )
+        )
+        header, row = rows[0], rows[1]
+        assert row[header.index("note")] == '\'=HYPERLINK("http://evil","x")'
+        assert row[header.index("created_by")] == "'@SUM(1+1)"
+        assert row[header.index("original_value")] == "-2000.0"
