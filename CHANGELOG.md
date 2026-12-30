@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- `dev/screenshots.py` retakes the README and documentation screenshots from demo data.
+
 ## [0.2.2] - 2026-12-30
 
 ### Fixed
