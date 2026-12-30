@@ -698,7 +698,7 @@ class TestHiddenAttributeActuallyHides:
                 const chart = Chart.getChart(document.getElementById('chart'));
                 const index = chart.data.datasets[0].data.findIndex((p) => p.y === -2000);
                 if (index < 0) return false;
-                chart.options.onClick(null, [{ index }], chart);
+                chart.options.onClick(null, [{ datasetIndex: 0, index }], chart);
                 return true;
             }"""
         )
@@ -903,17 +903,61 @@ class TestGraphPage:
         )
         assert plotted == 3
 
-    def test_non_numeric_points_are_explained_not_just_counted(
+    def test_readings_that_are_not_numbers_are_marked_and_counted(
         self, page: Any, adapter: FakeAdapter
     ) -> None:
-        # "19974 of 20000 points plotted" alone does not say why 26 are
-        # missing — they are real "unknown"/"unavailable" readings (a
-        # dropout, an integration restart), shown as gaps rather than points,
-        # not a bug losing data.
+        # "unknown" and "unavailable" are real readings (a dropout, an integration
+        # restart). They are marked along the bottom of the graph and counted, never
+        # silently left out.
         adapter.add_state(ENTITY, 900, SEED_TIMESTAMPS[2] + 100, "unknown")
         adapter.add_state(ENTITY, 901, SEED_TIMESTAMPS[2] + 200, "unavailable")
         _goto(page, f"/entity/{ENTITY}")
-        expect(page.locator("#point-count")).to_contain_text("2 non-numeric, shown as gaps")
+        expect(page.locator("#point-count")).to_contain_text(
+            "2 readings unavailable or unknown, marked along the bottom"
+        )
+        marks = page.evaluate(
+            "() => Chart.getChart(document.getElementById('chart'))"
+            ".data.datasets[1].data.map((d) => d.text)"
+        )
+        assert sorted(marks) == ["unavailable", "unknown"]
+        # The marks have a scale of their own: the readings stay on the value scale.
+        axes = page.evaluate(
+            "() => { const c = Chart.getChart(document.getElementById('chart'));"
+            " return [c.getDatasetMeta(0).yAxisID, c.getDatasetMeta(1).yAxisID]; }"
+        )
+        assert axes == ["y", "marks"]
+
+    def test_a_graph_without_such_readings_says_nothing_about_them(self, page: Any) -> None:
+        _goto(page, f"/entity/{ENTITY}")
+        expect(page.locator("#point-count")).to_contain_text("points plotted")
+        expect(page.locator("#point-count")).not_to_contain_text("unavailable")
+        marks = page.evaluate(
+            "() => Chart.getChart(document.getElementById('chart')).data.datasets[1].data.length"
+        )
+        assert marks == 0
+
+    def test_clicking_a_mark_explains_it_and_offers_no_correction(
+        self, page: Any, adapter: FakeAdapter
+    ) -> None:
+        adapter.add_state(ENTITY, 900, SEED_TIMESTAMPS[2] + 100, "unavailable")
+        _goto(page, f"/entity/{ENTITY}")
+        expect(page.locator("#point-count")).to_contain_text("unavailable or unknown")
+        page.evaluate(
+            """() => {
+                const chart = Chart.getChart(document.getElementById('chart'));
+                const mark = chart.getDatasetMeta(1).data[0].getProps(['x', 'y'], true);
+                const canvas = document.getElementById('chart');
+                const box = canvas.getBoundingClientRect();
+                canvas.dispatchEvent(new MouseEvent('click', {
+                    clientX: box.left + mark.x, clientY: box.top + mark.y, bubbles: true,
+                }));
+            }"""
+        )
+        expect(page.locator("#panel")).to_be_visible()
+        expect(page.locator("#p-value")).to_have_text("unavailable")
+        expect(page.locator("#p-not-a-number")).to_be_visible()
+        expect(page.locator("#p-form")).to_be_hidden()
+        expect(page.locator("#p-extend")).to_be_hidden()
 
     def test_backfilled_points_are_shown_explained_and_not_clickable(
         self, page: Any, adapter: FakeAdapter
@@ -1256,7 +1300,7 @@ class TestCorrectionFlow:
                 const index = chart.data.datasets[0].data
                     .findIndex((p) => eval(match));
                 if (index < 0) return false;
-                chart.options.onClick(null, [{ index }], chart);
+                chart.options.onClick(null, [{ datasetIndex: 0, index }], chart);
                 return true;
             }""",
             match,
@@ -1354,7 +1398,7 @@ class TestCorrectionFlow:
                 const chart = Chart.getChart(document.getElementById('chart'));
                 const index = chart.data.datasets[0].data.findIndex((p) => p.y === 999999.0);
                 if (index < 0) return false;
-                chart.options.onClick(null, [{ index }], chart);
+                chart.options.onClick(null, [{ datasetIndex: 0, index }], chart);
                 return true;
             }"""
         )
@@ -1391,7 +1435,7 @@ class TestCorrectionFlow:
                 const chart = Chart.getChart(document.getElementById('chart'));
                 const index = chart.data.datasets[0].data.findIndex((p) => p.y === 5.0);
                 if (index < 0) return false;
-                chart.options.onClick(null, [{ index }], chart);
+                chart.options.onClick(null, [{ datasetIndex: 0, index }], chart);
                 return true;
             }"""
         )
@@ -2594,7 +2638,7 @@ class TestRangeEditor:
         page.evaluate(
             """() => {
                 const chart = Chart.getChart(document.getElementById('chart'));
-                chart.options.onClick({}, [{ index: 5 }]);
+                chart.options.onClick({}, [{ datasetIndex: 0, index: 5 }]);
             }"""
         )
         page.click("#p-extend")
@@ -2832,7 +2876,7 @@ class TestEditingInsideTheOverview:
                 const chart = Chart.getChart(document.getElementById('chart'));
                 const index = chart.data.datasets[0].data.findIndex((p) => eval(match));
                 if (index < 0) return false;
-                chart.options.onClick(null, [{ index }], chart);
+                chart.options.onClick(null, [{ datasetIndex: 0, index }], chart);
                 return true;
             }""",
             match,

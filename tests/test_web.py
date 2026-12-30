@@ -456,6 +456,18 @@ class TestCorrectionApi:
         assert response.status_code == 409
         assert response.get_json()["kind"] == "conflict"
 
+    @pytest.mark.parametrize("expected", ["unavailable", None])
+    def test_a_reading_that_is_not_a_number_is_a_400_and_stays_as_it_is(
+        self, client: Any, adapter: FakeAdapter, expected: str | None
+    ) -> None:
+        adapter.states[2] = ("sensor.living_room_temperature", 1_700_000_300.0, "unavailable")
+        response = self._correct(client, expected_original=expected)
+        assert response.status_code == 400
+        assert response.get_json()["kind"] == "invalid_range"
+        assert "not a number" in response.get_json()["error"]
+        assert adapter.states[2][2] == "unavailable"
+        assert adapter.corrections == {}
+
     def test_a_counter_sensor_is_accepted_and_its_totals_rebuilt(
         self, client: Any, adapter: FakeAdapter
     ) -> None:

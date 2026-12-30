@@ -54,6 +54,7 @@ from hr_sql_utils import (
     effective_sensor_type,
     escape_like,
     is_total_increasing,
+    require_numeric_state,
     source_of,
     statistics_value,
     to_float,
@@ -1752,6 +1753,7 @@ class MariaDBAdapter(DatabaseAdapter):
                 f"'{row['state']}', not '{expected_original}'. Reload the graph "
                 "and try again."
             )
+        require_numeric_state(row["state"])
 
         ts = float(row["last_updated_ts"])
         state_dt = datetime.fromtimestamp(ts, tz=UTC).replace(tzinfo=None)
@@ -2136,7 +2138,8 @@ class MariaDBAdapter(DatabaseAdapter):
             """,
             (entity_id, start_ts, end_ts),
         )
-        rows: list[dict[str, Any]] = list(cur.fetchall())
+        # A reading that is not a number ('unavailable') is left as it is, never filled in.
+        rows: list[dict[str, Any]] = [r for r in cur.fetchall() if to_float(r["state"]) is not None]
 
         try:
             cur.execute(

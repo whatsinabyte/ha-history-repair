@@ -29,7 +29,7 @@ from hr_models import (
     StatisticsMetadata,
     StatisticsRow,
 )
-from hr_sql_utils import to_float
+from hr_sql_utils import require_numeric_state, to_float
 from hr_statistics import Reading
 
 
@@ -371,6 +371,7 @@ class FakeAdapter(DatabaseAdapter):
                 f"This value changed since you loaded it: it now reads '{current}', "
                 f"not '{expected_original}'."
             )
+        require_numeric_state(current)
 
         correction = Correction(
             id=self._next_correction_id,
@@ -475,7 +476,7 @@ class FakeAdapter(DatabaseAdapter):
         rows = [
             (state_id, ts, value, state_id in active_state_ids)
             for state_id, (owner, ts, value) in self.states.items()
-            if owner == entity_id and start_ts <= ts < end_ts
+            if owner == entity_id and start_ts <= ts < end_ts and to_float(value) is not None
         ]
         rows.sort(key=lambda r: r[1])
         return rows

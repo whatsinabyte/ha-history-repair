@@ -545,6 +545,64 @@ class TestApplyCorrection:
         )
         assert correction.sensor_type is SensorType.COUNTER
 
+    def test_a_reading_that_is_not_a_number_is_never_filled_in(self, db: SQLiteAdapter) -> None:
+        entity = db.get_entity(FLAKY)
+        assert entity.last_updated_ts is not None
+        points = db.fetch_states(FLAKY, 0, entity.last_updated_ts + 1).points
+        [first, *_] = [p for p in points if p.numeric_value is None]
+        assert first.state_id is not None
+        with pytest.raises(InvalidRange, match="not a number"):
+            db.apply_correction(
+                entity_id=FLAKY,
+                state_id=first.state_id,
+                expected_original=first.value,
+                new_value="12.0",
+                quality=Quality.SPIKE,
+                note=None,
+                created_by="pytest",
+            )
+        with pytest.raises(InvalidRange, match="not a number"):
+            db.apply_correction(
+                entity_id=FLAKY,
+                state_id=first.state_id,
+                expected_original=None,
+                new_value="12.0",
+                quality=Quality.SPIKE,
+                note=None,
+                created_by="pytest",
+            )
+        after = db.fetch_states(FLAKY, first.ts, first.ts + 0.001).points
+        assert [p.value for p in after] == [first.value]
+        assert db.list_corrections() == []
+
+    def test_a_bulk_correction_leaves_readings_that_are_not_numbers_alone(
+        self, db: SQLiteAdapter
+    ) -> None:
+        entity = db.get_entity(FLAKY)
+        assert entity.last_updated_ts is not None
+        everything = db.fetch_states(FLAKY, 0, entity.last_updated_ts + 1).points
+        word = next(p for p in everything if p.numeric_value is None)
+        start, end = word.ts - 900, word.ts + 900
+        before = db.fetch_states(FLAKY, start, end).points
+        assert any(p.numeric_value is not None for p in before)
+        words = {p.state_id: p.value for p in before if p.numeric_value is None}
+        assert words
+        preview = db.bulk_correction_preview(FLAKY, start, end)
+        assert preview.correctable == sum(1 for p in before if p.numeric_value is not None)
+        db.apply_bulk_correction(
+            entity_id=FLAKY,
+            start_ts=start,
+            end_ts=end,
+            strategy="constant",
+            value="1000.0",
+            quality=Quality.FROZEN,
+            note=None,
+            created_by="pytest",
+        )
+        after = db.fetch_states(FLAKY, start, end).points
+        assert {p.state_id: p.value for p in after if p.state_id in words} == words
+        assert all(p.value == "1000.0" for p in after if p.state_id not in words)
+
 
 class TestRestore:
     def _correct(self, db: SQLiteAdapter) -> tuple[int, str]:

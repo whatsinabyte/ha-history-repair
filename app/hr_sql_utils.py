@@ -17,6 +17,20 @@ from hr_models import SensorType, StatisticsMetadata
 from hr_statistics import convert_unit, reading_increase
 
 
+def require_numeric_state(state: object) -> None:
+    """Refuse to correct a reading that is not a number, such as 'unavailable'.
+
+    Such a state says the sensor had no value. Writing a number over it would invent a
+    reading, and for a calculated sensor the fix belongs in what it is calculated from.
+    """
+    if to_float(state) is None:
+        raise InvalidRange(
+            f"Nothing was changed: this reading is '{state}', not a number, so there is "
+            "nothing to correct. If the sensor is calculated from others, fix the readings "
+            "it is calculated from."
+        )
+
+
 def to_float(value: Any) -> float | None:
     """Parse a states.state string, which may be 'unknown', 'unavailable', ''.
 

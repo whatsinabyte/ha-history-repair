@@ -13,6 +13,12 @@ All notable changes to this project are documented here. The format follows
   that is left was not rebuilt.
 
 ### Changed
+- Readings that are `unavailable` or `unknown` are now marked as grey diamonds along the
+  bottom of the graph and counted ("2 readings unavailable or unknown, marked along the
+  bottom"), where they used to be mentioned as "non-numeric, shown as gaps" with nothing to
+  see. Opening one says there is nothing to correct. The server now refuses to write a number
+  over one, which the page used to allow by stepping to it, and a bulk correction leaves them
+  as they are.
 - The **Suspects shown** slider now sets how many suspects are listed (5 to 100, from Fewer to
   More), where it used to set a detection threshold. On a sensor that changes quickly, such as
   solar power read every 10 seconds, the old slider made no visible difference, because hundreds

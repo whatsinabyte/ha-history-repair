@@ -76,6 +76,7 @@
     cascadeWarning: document.getElementById('p-cascade-warning'),
     cascadeAckRow: document.getElementById('p-cascade-ack-row'),
     cascadeAck: document.getElementById('p-cascade-ack'),
+    notANumber: document.getElementById('p-not-a-number'),
   };
 
   let chart = null;
@@ -379,6 +380,10 @@
     fullScaleRow.hidden = !range;
     fullScaleLabel.textContent = offScale
       ? `Show full scale (${offScale} off the graph)` : 'Show full scale';
+    chart.data.datasets[1].data = points
+      .map((p, i) => ({ p, i }))
+      .filter(({ p }) => p.numeric_value === null && p.source === 'state')
+      .map(({ p, i }) => ({ i, x: p.ts * 1000, y: 0.04, text: p.value }));
     chart.update();
   }
 
@@ -390,6 +395,7 @@
         datasets: [{
           label: entity.friendly_name || entity.entity_id,
           data: [],
+          yAxisID: 'y',
           borderColor: accent,
           backgroundColor: accent,
           borderWidth: 1.5,
@@ -412,6 +418,21 @@
           pointStyle: (ctx) => pointStyle(ctx.raw).shape || 'circle',
           pointRotation: (ctx) => pointStyle(ctx.raw).rotation || 0,
           // Lets a marker sitting exactly on the clipped edge draw whole.
+          clip: 10,
+        }, {
+          /* Readings of 'unavailable' or 'unknown': not numbers, so not on the value
+             scale. Drawn along the bottom edge, on a scale of their own, so they are
+             seen and can be hovered, and never mistaken for a reading. */
+          label: 'Unavailable or unknown',
+          data: [],
+          yAxisID: 'marks',
+          showLine: false,
+          pointStyle: 'rectRot',
+          pointRadius: 6,
+          pointHoverRadius: 9,
+          pointBackgroundColor: 'transparent',
+          pointBorderColor: textDim,
+          pointBorderWidth: 2,
           clip: 10,
         }],
       },
@@ -436,7 +457,8 @@
         interaction: { mode: 'nearest', intersect: false, axis: 'xy' },
         onClick: (event, elements) => {
           if (bulkMode || !elements.length) return;
-          const point = points[chart.data.datasets[0].data[elements[0].index].i];
+          const hit = elements[0];
+          const point = points[chart.data.datasets[hit.datasetIndex].data[hit.index].i];
           if (point.source === 'statistics') {
             HC.toast(BACKFILL_EXPLANATION, '', 8000);
             return;
@@ -516,6 +538,7 @@
             },
             grid: { color: border },
           },
+          marks: { axis: 'y', display: false, min: 0, max: 1 },
           y: {
             title: entity.unit ? { display: true, text: entity.unit, color: textDim } : undefined,
             ticks: { color: textDim },
@@ -528,6 +551,9 @@
             callbacks: {
               label: (ctx) => {
                 const raw = ctx.raw;
+                if (ctx.datasetIndex === 1) {
+                  return [`${raw.text}`, 'Not a number, so there is nothing to correct'];
+                }
                 const unit = entity.unit ? ` ${entity.unit}` : '';
                 if (isBackfilled(raw)) {
                   return [`Hourly average: ${raw.value}${unit}`, BACKFILL_EXPLANATION];
@@ -840,9 +866,9 @@
         + `?start=${start}&end=${end}&suspects=${wanted}`
       );
       if (number !== loadNumber) return; /* a newer load has taken over */
-      /* Non-numeric states ('unknown', 'unavailable') cannot be plotted, but
-         they are still real rows a user may want to correct — they are kept
-         in `points` and drawn as gaps. */
+      /* Non-numeric states ('unknown', 'unavailable') cannot be plotted on the
+         value scale. They are kept in `points` and marked along the bottom of the
+         graph, where they can be hovered and opened, but not corrected. */
       points = showAverages ? data.points : data.points.filter((p) => p.source !== 'statistics');
       const stretches = correctable ? offScaleStretches() : [];
       const listed = (s) => stretches.some((t) => s.ts >= t.ts && s.ts <= t.until);
@@ -865,7 +891,10 @@
       // rather than a point — real, not a bug, but "19974 of 20000 points
       // plotted" alone does not say why the other 26 are missing.
       pointCount.textContent = `${plottable} of ${points.length} points plotted`
-        + (nonNumeric ? ` (${nonNumeric} non-numeric, shown as gaps)` : '')
+        + (nonNumeric
+          ? ` (${nonNumeric} reading${nonNumeric === 1 ? '' : 's'} unavailable or unknown, `
+            + 'marked along the bottom)'
+          : '')
         + (candidates ? ` · ${candidates} suspect${candidates === 1 ? '' : 's'}` : '')
         + (corrected ? ` · ${corrected} corrected` : '')
         + (thinned ? ' · line thinned to fit' : '');
@@ -928,7 +957,9 @@
     drawPoints(); /* so that the chosen reading is among those drawn */
     const wanted = points.indexOf(point);
     const index = chart.data.datasets[0].data.findIndex((d) => d.i === wanted);
+    const mark = chart.data.datasets[1].data.findIndex((d) => d.i === wanted);
     if (index >= 0) chart.setActiveElements([{ datasetIndex: 0, index }]);
+    else if (mark >= 0) chart.setActiveElements([{ datasetIndex: 1, index: mark }]);
     chart.update('none');
     if (window.matchMedia('(max-width: 900px)').matches) {
       chartWrap.scrollIntoView({ block: 'start' });
@@ -951,13 +982,15 @@
     /* A corrected point must be restored before it can be corrected again:
        re-correcting would otherwise record the previous correction as the
        "original" value and lose the real one. */
-    fields.form.hidden = isCorrected || !correctable;
+    const notANumber = point.numeric_value === null && point.source === 'state';
+    fields.notANumber.hidden = !notANumber;
+    fields.form.hidden = isCorrected || !correctable || notANumber;
 
     /* A suspect opens with the proposed replacement filled in; any other
        reading with its own value, to be edited. */
     const suspect = suspects.find((s) => s.ts === point.ts);
     const [first, last] = badRun(points.indexOf(point));
-    extendButton.hidden = isCorrected || !correctable;
+    extendButton.hidden = isCorrected || !correctable || notANumber;
     extendButton.textContent = first === last
       ? 'Select more readings' : `Select all ${last - first + 1} bad readings`;
     const unfilled = point.numeric_value === null ? '' : point.numeric_value;

@@ -129,6 +129,14 @@ sensor's line is thinned to fit the screen, keeping the highest and lowest
 value in each stretch of time; zooming in shows every reading. Readings off the
 edge of the graph are always listed as suspects, one entry for each stretch.
 
+Home Assistant also records moments when a sensor had no value at all, stored as
+`unavailable` or `unknown`. These are not numbers, so they are not on the value
+scale: each is a grey diamond along the bottom of the graph, and the line above the
+graph counts them. Hover one to see which it is. Opening one explains that there is
+nothing to correct, and none can be changed: writing a number there would invent a
+reading, and for a sensor calculated from others the fix belongs in what it is
+calculated from. A bulk correction over a range leaves them as they are.
+
 Below it, the entity list shows everything with recorded history. Filter by
 entity ID, or by type (Measurement/Counter/Unknown — see [Counter and energy
 sensors](#counter-and-energy-sensors) below for what that means), and sort by
