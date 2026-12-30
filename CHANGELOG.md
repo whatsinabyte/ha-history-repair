@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-30
+
 ### Fixed
 - Restoring a correction looked up the sensor's statistics a second time for every correction that was alone in its hour. A PostgreSQL test of that, which depended on the time of day, failed now and then in CI; it and the same checks in the other two suites now use fixed readings.
 - The bar with the Close button above a sensor opened from the Entities table now stays in view while the sensor is read. It scrolled away with the page, because the table's wrapper had become the thing it stuck to. Its background is solid, so the
@@ -38,6 +40,11 @@ All notable changes to this project are documented here. The format follows
   solar power read every 10 seconds, the old slider made no visible difference, because hundreds
   of readings were flagged at every position. The list always holds the worst ones, and a line
   under it says how many there are in all. The "Show all" button is gone.
+- The screenshots in the README and DOCS are retaken for the current screens, light and dark, on a
+  desktop and a phone.
+- The statistics fidelity tests can run against statistics that Home Assistant's own code compiled
+  from readings dated in the past (`dev/ha_inprocess.py`, about a minute), where a running
+  instance took an hour to produce the hourly rows.
 - The database test suites also run randomly generated sensors, corrections and restores,
   comparing every stored row with a rebuild from the readings.
 - Unit tests now pin what mutation testing showed to be unchecked: the statistics edge cases,
