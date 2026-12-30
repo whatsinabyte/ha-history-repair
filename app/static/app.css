@@ -816,7 +816,9 @@ details.more summary { cursor: pointer; color: var(--text-dim); margin-bottom: 8
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  background: transparent;
+  /* Opaque, in the colour of the frame behind it: the bar sticks while the sensor
+     scrolls under it, and a see-through one lets that text run through its title. */
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
   border-bottom-color: var(--border);
   padding-left: 18px;
   padding-right: 18px;
