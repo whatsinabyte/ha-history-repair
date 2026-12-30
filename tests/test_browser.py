@@ -2632,6 +2632,52 @@ class TestRangeEditor:
         page.locator("#suspect-list button").first.click()
         expect(page.locator("#bulk-panel")).to_be_visible()
 
+    @pytest.mark.parametrize("width", [390, 1280])
+    def test_the_panel_heading_keeps_close_at_the_right_and_in_view(
+        self, page: Any, adapter: FakeAdapter, width: int
+    ) -> None:
+        page.set_viewport_size({"width": width, "height": 520})
+        self._open(page, adapter)
+        close = page.locator("#bulk-panel-close")
+        assert close.inner_text().startswith("\u2715"), "Close has no cross, as the other one has"
+        geometry = page.evaluate(
+            "() => { const p = document.querySelector('#bulk-panel').getBoundingClientRect();"
+            " const b = document.querySelector('#bulk-panel-close').getBoundingClientRect();"
+            " const h = document.querySelector('#bulk-panel h2').getBoundingClientRect();"
+            " return { right: p.right - b.right, sameLine: Math.abs((b.top + b.bottom) / 2"
+            " - (h.top + h.bottom) / 2) < b.height }; }"
+        )
+        assert geometry["right"] <= 24, f"Close is {geometry['right']}px from the right edge"
+        assert geometry["sameLine"], "Close sits below the heading"
+        page.evaluate(
+            "() => { const p = document.querySelector('#bulk-panel');"
+            " p.scrollTop = p.scrollHeight; }"
+        )
+        offset = page.evaluate(
+            "() => document.querySelector('#bulk-panel .panel-head').getBoundingClientRect().top"
+            " - document.querySelector('#bulk-panel').getBoundingClientRect().top"
+        )
+        assert -1 <= offset <= 1, f"the heading scrolled away ({offset}px)"
+
+    def test_the_panel_heading_keeps_close_at_the_right_in_the_list(
+        self, page: Any, adapter: FakeAdapter
+    ) -> None:
+        page.set_viewport_size({"width": 390, "height": 800})
+        self._seed(adapter)
+        _goto(page, f"/entity/{self.ENTITY_ID}?embed=1")
+        page.locator("#suspect-list button").first.click()
+        expect(page.locator("#bulk-panel")).to_be_visible()
+        # A long span, as a range over many hours has, makes the heading wrap.
+        page.evaluate(
+            "() => { document.querySelector('#bulk-span').textContent ="
+            " ' \u00b7 12 h 40 min over the whole of the night'; }"
+        )
+        gap = page.evaluate(
+            "() => document.querySelector('#bulk-panel').getBoundingClientRect().right"
+            " - document.querySelector('#bulk-panel-close').getBoundingClientRect().right"
+        )
+        assert gap <= 24, f"Close is {gap}px from the right edge"
+
     def test_a_suspect_preselects_the_whole_bad_run(self, page: Any, adapter: FakeAdapter) -> None:
         self._open(page, adapter)
         expect(page.locator("#bulk-total")).to_have_text("3")
