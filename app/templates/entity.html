@@ -72,10 +72,10 @@
     <button type="button" id="to-listed" hidden>Back to the listed hour</button>
     <span class="muted mono" id="range-window"></span>
     <div class="row extra suspect-control">
-          <label for="sensitivity" style="margin: 0;" title="How many suspects to list under the graph. This does not change the problem list on the first page.">Suspects shown</label>
-      <span class="muted">More</span>
-      <input type="range" id="sensitivity" min="1" max="8" step="0.5" value="3" style="width: 120px;" aria-valuetext="Threshold 3.0">
+          <label for="sensitivity" style="margin: 0;" title="The most suspects to list under the graph. This does not change the problem list on the first page.">Suspects shown</label>
       <span class="muted">Fewer</span>
+      <input type="range" id="sensitivity" min="0" max="4" step="1" value="1" style="width: 120px;" aria-valuetext="Up to 10">
+      <span class="muted">More</span>
     </div>
     <span class="muted extra" id="point-count"></span>
     <label class="row extra" id="full-scale-row" hidden style="cursor: pointer; margin: 0;">
@@ -141,7 +141,7 @@
     <h2>Suspects, worst first</h2>
     <p class="muted" id="suspects-empty" hidden>Nothing stands out in this range.</p>
     <ol id="suspect-list"></ol>
-    <button type="button" id="suspects-more" hidden></button>
+    <p class="muted" id="suspects-note" hidden></p>
   </section>
   {% endif %}
 </div>

@@ -83,10 +83,13 @@
   let selected = null;
   /* Worst first, as the server ranked them for the loaded range. */
   let suspects = [];
-  let showAllSuspects = false;
+  /* How many the server was asked for, and how many there were in all. */
+  let suspectTotal = 0;
   /* Set while working down the list, so saving moves on to the next one. */
   let walkingSuspects = false;
-  const SUSPECTS_SHOWN = 10;
+  /* The slider's positions: the most suspects to list. */
+  const SUSPECT_COUNTS = [5, 10, 20, 50, 100];
+  const suspectCount = () => SUSPECT_COUNTS[Number(sensitivitySlider.value)] || 10;
   /* Above this many readings in view the line is thinned: per slice of time the
      first, last, lowest and highest are drawn. Every reading stays in `points`,
      for the suspects, the steppers and the corrections. */
@@ -96,7 +99,7 @@
   const suspectSection = document.getElementById('suspects');
   const suspectList = document.getElementById('suspect-list');
   const suspectsEmpty = document.getElementById('suspects-empty');
-  const suspectsMore = document.getElementById('suspects-more');
+  const suspectsNote = document.getElementById('suspects-note');
   let bulkMode = false;
   let dragStartX = null;
   let bulkRange = null; /* { startTs, endTs } once a drag completes */
@@ -175,8 +178,7 @@
     suspectSection.hidden = false;
     suspectsEmpty.hidden = suspects.length > 0;
     const unit = entity.unit ? ` ${entity.unit}` : '';
-    const shown = showAllSuspects ? suspects : suspects.slice(0, SUSPECTS_SHOWN);
-    suspectList.replaceChildren(...shown.map((s) => {
+    suspectList.replaceChildren(...suspects.map((s) => {
       const item = document.createElement('li');
       item.innerHTML = `<span class="suspect-time">${HC.escape(HC.formatTime(s.ts))}</span>`
         + `<span class="mono">${s.count > 1 ? `${s.count} readings, up to ` : ''}`
@@ -186,9 +188,9 @@
       item.querySelector('button').addEventListener('click', () => fixSuspect(s));
       return item;
     }));
-    suspectsMore.hidden = suspects.length <= SUSPECTS_SHOWN;
-    suspectsMore.textContent = showAllSuspects
-      ? `Show the worst ${SUSPECTS_SHOWN} only` : `Show all ${suspects.length}`;
+    suspectsNote.hidden = suspectTotal <= suspects.length;
+    suspectsNote.textContent = `The worst ${suspects.length} of ${suspectTotal}. `
+      + 'Move the slider toward More to list more.';
   }
 
   /* Tells a wild value from an ordinary one around a given reading. Judged
@@ -293,14 +295,6 @@
     }
   }
 
-  if (suspectsMore) {
-    suspectsMore.addEventListener('click', () => {
-      showAllSuspects = !showAllSuspects;
-      renderSuspects();
-      drawPoints();
-    });
-  }
-
   function drawnIndices(from, to, marked) {
     let first = 0;
     let last = points.length - 1;
@@ -349,7 +343,7 @@
     // Red is kept for what the list shows: marking every unusual reading
     // turned a volatile entity's whole graph red.
     const marked = new Set(
-      (showAllSuspects ? suspects : suspects.slice(0, SUSPECTS_SHOWN)).map((s) => s.ts),
+      suspects.map((s) => s.ts),
     );
     let offScale = 0;
     const from = chart.options.scales.x.min;
@@ -824,7 +818,7 @@
     const seconds = windowSpan();
     const end = windowEnd;
     const start = end - seconds;
-    const threshold = Number(sensitivitySlider.value);
+    const wanted = suspectCount();
     updateNavState();
     pointCount.textContent = 'Loading…';
 
@@ -843,7 +837,7 @@
     try {
       const data = await HC.get(
         `api/entities/${encodeURIComponent(entity.entity_id)}/states`
-        + `?start=${start}&end=${end}&threshold=${threshold}`
+        + `?start=${start}&end=${end}&suspects=${wanted}`
       );
       if (number !== loadNumber) return; /* a newer load has taken over */
       /* Non-numeric states ('unknown', 'unavailable') cannot be plotted, but
@@ -855,6 +849,7 @@
       suspects = stretches.concat(
         (data.suspects || []).filter((s) => !listed(s)).map(soundProposal),
       );
+      suspectTotal = stretches.length + (data.suspect_total || 0);
       drawPoints();
       renderSuspects();
       await loadTotals(start, end);
@@ -1108,7 +1103,7 @@
   let sensitivityTimer = null;
   sensitivitySlider.addEventListener('input', () => {
     sensitivitySlider.setAttribute(
-      'aria-valuetext', `Threshold ${Number(sensitivitySlider.value).toFixed(1)}`,
+      'aria-valuetext', `Up to ${suspectCount()}`,
     );
     /* Debounced rather than reloading on every drag tick — the slider fires
        continuously while dragged, and each tick is a network round trip. */

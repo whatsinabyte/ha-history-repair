@@ -22,7 +22,16 @@ from hr_fakes import SEED_WINDOW, FakeAdapter
 from hr_ha_api import HomeAssistantApiError
 from hr_models import HealthReport, Quality, SensorTraits, SensorType
 from hr_outliers import Problem, rank_problems
-from hr_web import IngressMiddleware, ScanBusy, ScanCache, create_app, current_user, serialise
+from hr_web import (
+    DEFAULT_SUSPECTS,
+    MAX_SUSPECTS,
+    IngressMiddleware,
+    ScanBusy,
+    ScanCache,
+    create_app,
+    current_user,
+    serialise,
+)
 
 
 class TestOnboardingGate:
@@ -202,6 +211,63 @@ class TestEntityApi:
         ).get_json()
         assert not any(p["is_candidate"] for p in body["points"])
         assert body["threshold"] == pytest.approx(1_000_000.0)
+
+    @staticmethod
+    def _noisy(adapter: FakeAdapter, entity: str = "sensor.noisy") -> tuple[float, float]:
+        """Sixty readings with a spike of a different size every sixth one."""
+        adapter.add_entity(entity, SensorType.MEASUREMENT)
+        adapter.add_statistics_metadata(entity, mean_type=1, has_sum=False)
+        start = SEED_WINDOW[0]
+        for index in range(60):
+            wobble = (0.0, 0.1, -0.1, 0.2, -0.2)[index % 5]
+            spike = 5.0 + index if index % 6 == 3 else 0.0
+            adapter.add_state(entity, 900 + index, start + index * 10, str(20.0 + wobble + spike))
+        return start, start + 600
+
+    @pytest.mark.parametrize(("asked", "expected"), [("3", 3), ("1", 1), ("0", 1), ("-4", 1)])
+    def test_the_suspects_are_cut_to_the_number_asked_for(
+        self, client: Any, adapter: FakeAdapter, asked: str, expected: int
+    ) -> None:
+        start, end = self._noisy(adapter)
+        body = client.get(
+            f"/api/entities/sensor.noisy/states?start={start}&end={end}&suspects={asked}"
+        ).get_json()
+        assert len(body["suspects"]) == expected
+        assert body["suspect_limit"] == expected
+        # The full count is reported, whatever was asked for.
+        assert body["suspect_total"] > 3
+
+    def test_the_suspects_listed_are_the_worst_ones(
+        self, client: Any, adapter: FakeAdapter
+    ) -> None:
+        start, end = self._noisy(adapter)
+        url = f"/api/entities/sensor.noisy/states?start={start}&end={end}"
+        everything = client.get(f"{url}&suspects=100").get_json()["suspects"]
+        three = client.get(f"{url}&suspects=3").get_json()["suspects"]
+        assert three == everything[:3]
+        departures = [s["departure"] for s in everything]
+        assert departures == sorted(departures, reverse=True)
+
+    def test_asking_for_more_than_the_limit_gives_the_limit(
+        self, client: Any, adapter: FakeAdapter
+    ) -> None:
+        start, end = self._noisy(adapter)
+        body = client.get(
+            f"/api/entities/sensor.noisy/states?start={start}&end={end}&suspects=100000"
+        ).get_json()
+        assert body["suspect_limit"] == MAX_SUSPECTS
+
+    def test_without_a_number_the_default_count_is_listed(
+        self, client: Any, adapter: FakeAdapter
+    ) -> None:
+        start, end = self._noisy(adapter)
+        body = client.get(f"/api/entities/sensor.noisy/states?start={start}&end={end}").get_json()
+        assert body["suspect_limit"] == DEFAULT_SUSPECTS
+        assert len(body["suspects"]) == min(DEFAULT_SUSPECTS, body["suspect_total"])
+
+    def test_a_count_that_is_not_a_number_is_refused(self, client: Any) -> None:
+        response = client.get("/api/entities/sensor.living_room_temperature/states?suspects=nan")
+        assert response.status_code == 400
 
     def test_a_counter_entity_uses_counter_detection(
         self, client: Any, adapter: FakeAdapter
