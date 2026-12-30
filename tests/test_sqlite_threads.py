@@ -24,6 +24,10 @@ from hr_sqlite import SQLiteAdapter
 def adapter(tmp_path: Path) -> Any:
     path = tmp_path / "threads.db"
     setup = sqlite3.connect(path)
+    # Home Assistant's recorder runs in WAL mode, where readers never wait for a writer.
+    # In the default rollback-journal mode a committing writer blocks them for longer than
+    # the adapter's short busy timeout, which says nothing about the adapter.
+    setup.execute("PRAGMA journal_mode=WAL")
     setup.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
     setup.commit()
     setup.close()
