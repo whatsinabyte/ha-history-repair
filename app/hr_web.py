@@ -64,7 +64,9 @@ MAX_SCAN_DAYS = 365
 MAX_PROBLEMS = 20
 SCAN_CACHE_SECONDS = 600
 # Enough to work through; beyond this the list stops being a shortlist.
-MAX_SUSPECTS = 50
+# How many suspects a request may ask for, and how many it gets when it does not say.
+MAX_SUSPECTS = 100
+DEFAULT_SUSPECTS = 10
 
 
 class IngressMiddleware:
@@ -640,6 +642,10 @@ def create_app(
         threshold = query_number("threshold", DEFAULT_THRESHOLD)
         if threshold is None:
             threshold = DEFAULT_THRESHOLD
+        wanted = query_number("suspects", DEFAULT_SUSPECTS)
+        suspect_limit = (
+            DEFAULT_SUSPECTS if wanted is None else int(min(max(wanted, 1), MAX_SUSPECTS))
+        )
 
         entity = db.get_entity(entity_id)
         series = db.fetch_states(entity_id, start_ts, end_ts, limit=MAX_GRAPH_READINGS, newest=True)
@@ -685,7 +691,10 @@ def create_app(
             start=start_ts,
             end=end_ts,
             points=serialised_points,
-            suspects=serialise(suspects[:MAX_SUSPECTS]),
+            suspects=serialise(suspects[:suspect_limit]),
+            # How many there were before the list was cut to what was asked for.
+            suspect_total=len(suspects),
+            suspect_limit=suspect_limit,
             # The browser needs to know it is looking at part of the range, so
             # an absent outlier cannot be mistaken for a clean sensor.
             truncated=series.truncated,

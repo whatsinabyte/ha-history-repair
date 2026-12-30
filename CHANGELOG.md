@@ -13,6 +13,11 @@ All notable changes to this project are documented here. The format follows
   that is left was not rebuilt.
 
 ### Changed
+- The **Suspects shown** slider now sets how many suspects are listed (5 to 100, from Fewer to
+  More), where it used to set a detection threshold. On a sensor that changes quickly, such as
+  solar power read every 10 seconds, the old slider made no visible difference, because hundreds
+  of readings were flagged at every position. The list always holds the worst ones, and a line
+  under it says how many there are in all. The "Show all" button is gone.
 - The database test suites also run randomly generated sensors, corrections and restores,
   comparing every stored row with a rebuild from the readings.
 - Unit tests now pin what mutation testing showed to be unchecked: the statistics edge cases,

@@ -154,11 +154,12 @@ likely errors, worst first, each with a proposed replacement taken from the
 readings around it. **Fix** opens it with that value filled in, or, when
 wildly wrong readings sit next to each other, selects the whole stretch (see
 [Correcting a whole range at once](#correcting-a-whole-range-at-once)). Saving
-moves on to the next one. The **Suspects shown** slider, from **More** to **Fewer**, controls how much is
-listed: toward More it includes borderline ones. It does not change the problem
-list on the first screen. A sensor that changes
-quickly by nature (solar power under passing clouds) will list ordinary
-readings too. Nothing changes until you save.
+moves on to the next one. The **Suspects shown** slider, from **Fewer** to **More**, sets the most that are
+listed (5, 10, 20, 50 or 100). The list always holds the worst ones, and a
+line under it says how many more there are. A sensor with nothing unusual lists
+fewer than you ask for. The slider does not change the problem list on the first
+screen. A sensor that changes quickly by nature (solar power under passing
+clouds) will list ordinary readings too, so there you can have far more than 100. Nothing changes until you save.
 
 On a phone, the explanations about counters and statistics sit behind the **ⓘ**
 buttons, and the suspects slider and full scale behind **⚙**. Reason and note are under

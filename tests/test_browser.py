@@ -1046,59 +1046,58 @@ class TestGraphPage:
         assert display_formats["week"] == "d MMM yyyy"
         assert display_formats["month"] == "MMM yyyy"
 
-    def test_dragging_sensitivity_reloads_with_the_new_threshold(self, page: Any) -> None:
+    def test_dragging_the_suspects_slider_asks_for_that_many(self, page: Any) -> None:
         # Proof the slider reaches the API at all, independent of any
         # particular fixture's deviation numbers.
         _goto(page, f"/entity/{ENTITY}")
         expect(page.locator("#point-count")).to_contain_text("suspect")
 
         slider = page.locator("#sensitivity")
-        with page.expect_request(lambda r: "threshold=6.5" in r.url):
-            slider.fill("6.5")
+        with page.expect_request(lambda r: "suspects=50" in r.url):
+            slider.fill("3")
             slider.dispatch_event("input")
-        expect(slider).to_have_attribute("aria-valuetext", "Threshold 6.5")
+        expect(slider).to_have_attribute("aria-valuetext", "Up to 50")
 
-    def test_a_slow_answer_for_an_old_threshold_does_not_overwrite_a_newer_one(
+    @staticmethod
+    def _spiky(adapter: FakeAdapter, entity: str, spikes: int) -> None:
+        adapter.add_entity(entity, SensorType.MEASUREMENT)
+        adapter.add_statistics_metadata(entity, mean_type=1, has_sum=False)
+        now = time.time()
+        for index in range(spikes * 8):
+            wobble = (0.0, 0.1, -0.1, 0.2, -0.2)[index % 5]
+            spike = 7.0 + index / 4 if index % 8 == 4 else 0.0
+            adapter.add_state(
+                entity, 900 + index, now - (spikes * 8 - index) * 600, str(20 + wobble + spike)
+            )
+
+    def test_a_slow_answer_for_an_old_count_does_not_overwrite_a_newer_one(
         self, page: Any, adapter: FakeAdapter
     ) -> None:
         # The slider stays usable while a request is out, so answers can arrive out of
-        # order. The graph must end up showing the threshold the slider is at.
+        # order. The list must end up showing the count the slider is at.
         entity = "sensor.noisy_e2e"
-        adapter.add_entity(entity, SensorType.MEASUREMENT)
-        now = time.time()
-        for index in range(60):
-            wobble = (0.0, 0.6, -0.5, 0.9, -0.8)[index % 5]
-            value = 20.0 + wobble + (7.0 if index in (20, 41) else 0.0)
-            adapter.add_state(entity, 900 + index, now - (60 - index) * 600, str(value))
-        counts = {}
-        for threshold in (1, 8):
-            url = f"{page.base_url}/api/entities/{entity}/states?threshold={threshold}"
-            counts[threshold] = len(page.request.get(url).json()["suspects"])
-        assert counts[1] != counts[8], counts
-
+        self._spiky(adapter, entity, 30)
         _goto(page, f"/entity/{entity}")
         held: list[Any] = []
 
         def hold_the_first(route: Any) -> None:
-            if "threshold=1&" in route.request.url + "&" and not held:
+            if "suspects=5&" in route.request.url + "&" and not held:
                 held.append(route)  # answered later, by the test
             else:
                 route.continue_()
 
         page.route("**/api/entities/*/states*", hold_the_first)
         slider = page.locator("#sensitivity")
-        slider.fill("1")
+        slider.fill("0")
         slider.dispatch_event("input")
         page.wait_for_timeout(600)  # the 200 ms debounce has fired and the request is held
         assert held, "the first request was not made"
-        slider.fill("8")
+        slider.fill("2")
         slider.dispatch_event("input")
-        suspects = counts[8]
-        expect(page.locator("#point-count")).to_contain_text(f"{suspects} suspect")
+        expect(page.locator("#suspect-list li")).to_have_count(20)
         held[0].continue_()  # now the old answer arrives, late
         page.wait_for_timeout(800)
-        expect(page.locator("#point-count")).to_contain_text(f"{suspects} suspect")
-        expect(page.locator("#point-count")).not_to_contain_text(f"{counts[1]} suspect")
+        expect(page.locator("#suspect-list li")).to_have_count(20)
 
     def test_the_page_keeps_its_place_across_a_reload(self, page: Any) -> None:
         page.set_viewport_size({"width": 1280, "height": 500})
@@ -1176,30 +1175,28 @@ class TestGraphPage:
         page.click("#to-listed")
         expect(page.locator("#to-listed")).to_be_hidden()
 
-    def test_raising_sensitivity_clears_a_borderline_candidate(
+    def test_the_slider_sets_how_many_suspects_are_listed(
         self, page: Any, adapter: FakeAdapter
     ) -> None:
-        # A moderate deviation (4.5) that the default threshold (3.0) flags
-        # and a higher one (5.0) does not — chosen by running the detector
-        # directly, not guessed. Confirms the slider changes what gets
-        # flagged, not merely that a request goes out.
-        adapter.add_entity("sensor.borderline", SensorType.MEASUREMENT)
-        adapter.add_statistics_metadata("sensor.borderline", mean_type=1, has_sum=False)
-        # Comfortably in the past: SEED_TIMESTAMPS[0] alone is only 1800s
-        # before module import, and the last of 9 points 300s apart would
-        # land in the future by the time the browser actually loads the page.
-        base_ts = SEED_TIMESTAMPS[0] - 3600
-        for i, value in enumerate([9.0, 11.0, 9.5, 10.5, 9.0, 11.0, 9.5, 10.5, 15.0]):
-            adapter.add_state("sensor.borderline", 100 + i, base_ts + i * 300, str(value))
-
-        _goto(page, "/entity/sensor.borderline")
-        expect(page.locator("#point-count")).to_contain_text("1 suspect")
+        # More suspects than the default lists: moving the slider has to show a different
+        # number, and the note under the list has to say how many there are in all.
+        self._spiky(adapter, "sensor.spiky", 14)
+        _goto(page, "/entity/sensor.spiky")
+        items, note = page.locator("#suspect-list li"), page.locator("#suspects-note")
+        expect(items).to_have_count(10)
+        expect(note).to_contain_text("The worst 10 of 14")
 
         slider = page.locator("#sensitivity")
-        with page.expect_request(lambda r: "threshold=5" in r.url):
-            slider.fill("5")
-            slider.dispatch_event("input")
-        expect(page.locator("#point-count")).not_to_contain_text("suspect")
+        slider.fill("2")
+        slider.dispatch_event("input")
+        expect(items).to_have_count(14)
+        expect(note).to_be_hidden()
+
+        slider.fill("0")
+        slider.dispatch_event("input")
+        expect(items).to_have_count(5)
+        expect(note).to_contain_text("The worst 5 of 14")
+        expect(page.locator("#point-count")).to_contain_text("5 suspects")
 
 
 class TestRangeNavigation:
