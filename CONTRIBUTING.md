@@ -32,7 +32,7 @@ repository.json       ← HA app store manifest
 ruff.toml / mypy.ini / pytest.ini
 Makefile / .pre-commit-config.yaml / .editorconfig
 docs/                 ← design notes
-dev/                  ← setup.sh, local databases, schema and seed scripts
+dev/                  ← setup.sh, local databases, schema, seed and screenshot scripts
 ```
 
 `pytest.ini` sets `pythonpath = app tests`, so both production modules and
@@ -164,6 +164,21 @@ HR_HA_SQLITE=.devdb/sqlite/ha_test_inprocess.db \
 ```
 
 The live WebSocket checks in `test_ha_api_live.py` still need the running instance.
+
+## Retaking the screenshots
+
+The pictures in `screenshots/` (used by the README and `DOCS.md`) come from demo data, not
+from anyone's recorder. `dev/screenshots.py` builds a throwaway SQLite recorder, seeds it,
+runs the app against it and drives Chromium at the sizes the pictures have, light and dark,
+on desktop and phone. It needs `.venv-ha-schema` and Playwright's Chromium, and takes about
+a minute:
+
+```bash
+.venv-check/bin/python dev/screenshots.py
+```
+
+Look at every image before committing: the pictures depend on the page layout. The
+onboarding picture is not produced by the script and is kept as it is.
 
 ## Checking the packaging
 
