@@ -230,11 +230,14 @@ input[type="checkbox"] {
    2px wider than this container at 700px with a long entity_id present, and
    `auto` turned that stray 2px into a visible horizontal scrollbar. hidden
    is safe because `overflow-wrap: anywhere` below already guarantees no
-   readable content ever needs that scroll to reach it. The mobile breakpoint
+   readable content ever needs that scroll to reach it. `clip`, not `hidden`, because
+   `hidden` makes this wrapper the scroll container that a sticky bar inside it sticks
+   to, and it never scrolls: the close bar of a sensor opened from this table would
+   then never stay in view. The mobile breakpoint
    below overrides these margins/padding for its own full-bleed stacked-card
    layout, where the question does not apply. */
 .table-scroll {
-  overflow-x: hidden;
+  overflow-x: clip;
   margin-left: -18px;
   margin-right: -18px;
   padding-left: 14px;
