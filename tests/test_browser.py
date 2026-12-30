@@ -2638,13 +2638,48 @@ class TestRangeEditor:
 
     def test_each_end_moves_one_reading_at_a_time(self, page: Any, adapter: FakeAdapter) -> None:
         self._open(page, adapter)
-        page.get_by_role("button", name="From 1 earlier").click()
-        page.get_by_role("button", name="To 10 later").click()
+        page.get_by_role("button", name="From 1 reading earlier").click()
+        page.get_by_role("button", name="To 10 readings later").click()
         expect(page.locator("#bulk-total")).to_have_text("14")
-        page.get_by_role("button", name="From 10 later").click()
-        page.get_by_role("button", name="From 10 later").click()
+        page.get_by_role("button", name="From 10 readings later").click()
+        page.get_by_role("button", name="From 10 readings later").click()
         expect(page.locator("#bulk-total")).to_have_text("1")
-        expect(page.get_by_role("button", name="From 1 later")).to_be_disabled()
+        expect(page.get_by_role("button", name="From 1 reading later")).to_be_disabled()
+
+    AXIS = """() => {
+        const x = Chart.getChart(document.getElementById('chart')).scales.x;
+        return [x.min, x.max];
+    }"""
+
+    def test_pushing_an_end_moves_the_selection_and_not_the_axis(
+        self, page: Any, adapter: FakeAdapter
+    ) -> None:
+        self._open(page, adapter)
+        expect(page.locator("#bulk-span")).to_have_text(" · 2 min")
+        before = page.evaluate(self.AXIS)
+        wide = page.evaluate("() => document.getElementById('selection-overlay').offsetWidth")
+        page.get_by_role("button", name="To 1 reading later").click()
+        expect(page.locator("#bulk-total")).to_have_text("4")
+        page.get_by_role("button", name="From 1 reading earlier").click()
+        expect(page.locator("#bulk-total")).to_have_text("5")
+        assert page.evaluate(self.AXIS) == before
+        grown = page.evaluate("() => document.getElementById('selection-overlay').offsetWidth")
+        assert grown > wide
+
+    def test_an_end_pushed_off_the_graph_brings_the_view_along(
+        self, page: Any, adapter: FakeAdapter
+    ) -> None:
+        self._open(page, adapter)
+        _, shown_to = page.evaluate(self.AXIS)
+        last = page.evaluate(
+            "() => { const d = Chart.getChart(document.getElementById('chart'))"
+            ".data.datasets[0].data; return d[d.length - 1].x; }"
+        )
+        assert last > shown_to  # the newest reading starts off the graph
+        page.get_by_role("button", name="To 10 readings later").click()
+        page.get_by_role("button", name="To 10 readings later").click()
+        expect(page.locator("#bulk-total")).to_have_text("20")
+        assert page.evaluate(self.AXIS)[1] >= last
 
     def test_a_single_point_can_be_widened(self, page: Any, adapter: FakeAdapter) -> None:
         self._open(page, adapter)

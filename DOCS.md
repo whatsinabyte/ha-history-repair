@@ -224,9 +224,12 @@ select them:
 - Click one reading, then **Select more readings**.
 - Click **Correct a range** and drag across the stretch of the graph.
 
-The graph enlarges the selection. **From** and **To** show the first and last
-reading; move either one by 1 (**‹ ›**) or 10 (**« »**) readings, so there is
-no need to aim on the graph. Check the highlighted stretch before saving: a long
+The graph enlarges the selection when it opens. **From (left edge)** and **To (right
+edge)** show the first and last reading; move either one by 1 (**‹ ›**) or 10
+(**« »**) readings, so there is no need to aim on the graph. The graph stays
+where it is while you do, so the highlighted stretch grows or shrinks from the edge
+you pushed, and it moves only when an edge would otherwise leave the graph. The
+heading says how many readings are selected and how much time they cover. Check the highlighted stretch before saving: a long
 or unusual one may not be picked up in full.
 
 The panel shows how many readings are selected (and how many are already
