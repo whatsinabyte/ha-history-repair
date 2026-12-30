@@ -19,6 +19,7 @@ import pytest
 
 from hr_config import SQLiteConfig
 from hr_sqlite import SQLiteAdapter
+from random_scenarios import SEEDS, run_case
 from sparse_scenarios import SCENARIOS, Rig
 
 _CANONICAL = os.environ.get("HR_SQLITE_TEST_DB")
@@ -67,3 +68,8 @@ def test_a_sparse_sensor_is_corrected_as_home_assistant_would_have_stored_it(
     rig: SqliteRig, scenario: Any
 ) -> None:
     scenario(rig)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_random_sensors_and_corrections_match_a_rebuild(rig: SqliteRig, seed: int) -> None:
+    run_case(rig, seed)

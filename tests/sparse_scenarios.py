@@ -479,6 +479,25 @@ def check_a_correction_in_purged_buckets_ahead_of_the_first_five_minute_row(rig:
     assert bad == [], bad
 
 
+def check_a_reading_held_into_purged_buckets_changes_the_first_row_that_is_left(rig: Rig) -> None:
+    # The first reading is corrected up past the second, which is two hours later: the fall
+    # (a step of -0.78, not a reset) is made in five-minute buckets the recorder has purged,
+    # and the first row that is left has to carry it.
+    readings = [
+        (T0 + 120, "1000.0"),
+        (T0 + 2 * 3600 + 600, "1000.0"),
+        (T0 + 2 * 3600 + 3000, "1001.0"),
+        (T0 + 3 * 3600 + 600, "1002.0"),
+    ]
+    sid = _build(rig, readings, "counter")
+    _seed_statistics(rig, sid, "counter")
+    cut = T0 + 2 * 3600 + 2400
+    rig.run("DELETE FROM statistics_short_term WHERE metadata_id = ? AND start_ts < ?", (sid, cut))
+    _correct(rig, "1000.0", "1000.78")
+    bad = [m for m in _mismatches(rig, sid, "counter") if m[0] == "hourly" or m[1] >= cut]
+    assert bad == [], bad
+
+
 SCENARIOS: list[Callable[[Rig], None]] = [
     value for name, value in sorted(globals().items()) if name.startswith("check_")
 ]

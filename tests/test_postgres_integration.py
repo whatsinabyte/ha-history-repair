@@ -38,6 +38,7 @@ import hr_corrections
 from hr_config import DatabaseConfig
 from hr_db import ConcurrentModification, ConnectionFailed, InvalidRange, LockTimeout, NotFound
 from hr_models import Quality, SensorType
+from random_scenarios import SEEDS, run_case
 from sparse_scenarios import SCENARIOS, Rig
 
 psycopg = pytest.importorskip("psycopg")
@@ -2294,3 +2295,9 @@ class TestSparseSensors:
         self, rig: _SparseRig, scenario: Any
     ) -> None:
         scenario(rig)
+
+    @pytest.mark.parametrize("seed", SEEDS)
+    def test_random_sensors_and_corrections_match_a_rebuild(
+        self, rig: _SparseRig, seed: int
+    ) -> None:
+        run_case(rig, seed)
