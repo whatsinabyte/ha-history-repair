@@ -628,6 +628,62 @@ class TestAmendPartialHour:
         amended = amend_partial_hour(stored, siblings, {})
         assert (amended.mean, amended.min, amended.max) == (None, 20.0, 22.0)
 
+    def test_an_extreme_equal_to_a_surviving_one_is_not_hidden_and_follows_the_correction(
+        self,
+    ) -> None:
+        # The stored minimum is what the surviving bucket had: nothing lives in the purged part.
+        stored = self._bucket(0, 12.0, 5.0, 20.0)
+        siblings = [self._bucket(1800.0, 21.0, 7.0, 21.0)]
+        before = {1800.0: self._bucket(1800.0, 20.0, 5.0, 20.0)}
+
+        amended = amend_partial_hour(stored, siblings, before)
+
+        assert amended.min == 7.0
+
+    def test_a_correction_below_an_extreme_from_the_purged_part_lowers_it(self) -> None:
+        stored = self._bucket(0, 12.0, 5.0, 40.0)
+        siblings = [self._bucket(1800.0, 2.0, 2.0, 2.0)]
+        before = {1800.0: self._bucket(1800.0, 20.0, 20.0, 20.0)}
+
+        amended = amend_partial_hour(stored, siblings, before)
+
+        assert amended.min == 2.0  # the new low, not the old stored one
+        assert amended.max == 40.0  # still from the purged part
+
+    def test_a_bucket_left_without_readings_keeps_a_hidden_stored_extreme(self) -> None:
+        stored = self._bucket(0, 12.0, 1.0, 40.0)
+        siblings = [MeasurementBucket(1800.0, None, None, None)]
+        before = {1800.0: self._bucket(1800.0, 20.0, 3.0, 30.0)}
+
+        amended = amend_partial_hour(stored, siblings, before)
+
+        assert (amended.mean, amended.min, amended.max) == (12.0, 1.0, 40.0)
+
+    def test_a_bucket_left_without_readings_drops_an_extreme_that_lived_in_it(self) -> None:
+        stored = self._bucket(0, 12.0, 3.0, 30.0)
+        siblings = [MeasurementBucket(1800.0, None, None, None)]
+        before = {1800.0: self._bucket(1800.0, 20.0, 3.0, 30.0)}
+
+        amended = amend_partial_hour(stored, siblings, before)
+
+        assert (amended.min, amended.max) == (None, None)
+
+    def test_the_lowest_of_several_surviving_minimums_decides_what_was_hidden(self) -> None:
+        # Two buckets survive, one at 8 and one at 3; the stored minimum is the 3. The 3 is
+        # then corrected to 6, so the hour's low is now the 6: it did not live in the purged part.
+        stored = self._bucket(0, 12.0, 3.0, 20.0)
+        siblings = [self._bucket(1800.0, 9.0, 8.0, 9.0), self._bucket(2100.0, 6.0, 6.0, 6.0)]
+        before = {2100.0: self._bucket(2100.0, 3.0, 3.0, 3.0)}
+
+        amended = amend_partial_hour(stored, siblings, before)
+
+        assert amended.min == 6.0
+
+    def test_the_row_keeps_its_start(self) -> None:
+        stored = self._bucket(7200.0, 12.0, 5.0, 20.0)
+        amended = amend_partial_hour(stored, [self._bucket(9000.0, 20.0, 20.0, 20.0)], {})
+        assert amended.start_ts == 7200.0
+
 
 class TestShiftTotals:
     @staticmethod
@@ -710,6 +766,87 @@ class TestShiftTotals:
         assert [r.sum for r in rebuilt] == [2, 4]
 
 
+class TestShiftTotalsEdges:
+    @staticmethod
+    def _rows(*pairs: tuple[float, float | None]) -> list[CounterBucket]:
+        return [CounterBucket(300.0 * (i + 1), s, t) for i, (s, t) in enumerate(pairs)]  # type: ignore[arg-type]
+
+    def test_a_copied_row_is_taken_over_as_it_is(self) -> None:
+        # An hour is its last 5-minute row: state and total both, whatever was stored.
+        rows = self._rows((100, 10), (110, 20))
+        copied = {300.0: CounterBucket(299.0, 105.0, 15.0)}
+
+        rebuilt = shift_totals(
+            rows, [100, 110], [False, False], CounterBucket(0.0, 90, 5.0), copied=copied
+        )
+
+        assert rebuilt[0] == CounterBucket(300.0, 105.0, 15.0)
+        assert rebuilt[1].start_ts == 600.0 and rebuilt[1].sum == 25.0  # not copied: shifted on
+
+    def test_a_row_that_is_not_in_copied_is_not_taken_from_another(self) -> None:
+        rows = self._rows((100, 10))
+        copied = {900.0: CounterBucket(900.0, 999.0, 999.0)}
+        rebuilt = shift_totals(rows, [100], [False], CounterBucket(0.0, 90, 5.0), copied=copied)
+        assert rebuilt[0].sum == 10.0
+
+    def test_rows_and_readings_of_different_lengths_are_refused(self) -> None:
+        rows = self._rows((100, 10), (110, 20))
+        with pytest.raises(ValueError):
+            shift_totals(rows, [100], [False, False], CounterBucket(0.0, 90, 5.0))
+        with pytest.raises(ValueError):
+            shift_totals(rows, [100, 110], [False], CounterBucket(0.0, 90, 5.0))
+
+    def test_a_fall_is_a_reset_unless_the_sensor_is_a_total(self) -> None:
+        rows = self._rows((200, 100))
+        previous = CounterBucket(0.0, 200.0, 50.0)
+        # 200 -> 50 is a fall of more than a tenth: a reset adds the whole new reading.
+        assert shift_totals(rows, [50], [True], previous)[0].sum == 100.0
+        # A total sensor can fall for real: it adds the (negative) difference.
+        assert shift_totals(rows, [50], [True], previous, total_increasing=False)[0].sum == -100.0
+
+    def test_the_first_row_of_a_chain_starts_at_zero_when_it_is_reworked(self) -> None:
+        rows = self._rows((100, 40))
+        assert shift_totals(rows, [105], [True], None)[0] == CounterBucket(300.0, 105, 0.0)
+
+    def test_the_first_row_of_a_chain_keeps_its_total_when_it_is_not_reworked(self) -> None:
+        rows = self._rows((100, 40), (110, 50))
+        rebuilt = shift_totals(rows, [100, 110], [False, False], None)
+        assert [r.sum for r in rebuilt] == [40, 50]
+
+    def test_the_first_row_with_steps_is_what_its_readings_add_plus_an_adjustment(self) -> None:
+        # Its readings now add 3 where they added 2; the stored 12 held an adjustment of 10.
+        rows = self._rows((100, 12))
+        rebuilt = shift_totals(rows, [103], [True], None, steps=[(3.0, 2.0)])
+        assert rebuilt[0].sum == 13.0
+
+    def test_the_first_row_with_steps_but_no_stored_total_is_worked_out_without_them(self) -> None:
+        rows = self._rows((100, None))
+        rebuilt = shift_totals(rows, [103], [True], None, steps=[(3.0, 2.0)])
+        assert rebuilt[0].sum == 0.0
+
+    def test_a_total_given_for_a_row_that_is_not_stored_still_means_a_first_row(self) -> None:
+        rows = self._rows((100, 40))
+        assert shift_totals(rows, [105], [True], None, previous_total=7.0)[0].sum == 0.0
+
+    def test_the_first_row_that_is_not_reworked_ignores_steps(self) -> None:
+        rows = self._rows((100, 12))
+        rebuilt = shift_totals(rows, [103], [False], None, steps=[(3.0, 2.0)])
+        assert rebuilt[0].sum == 12.0
+
+    def test_a_first_row_without_a_stored_total_counts_as_zero(self) -> None:
+        rows = self._rows((100, None))
+        assert shift_totals(rows, [100], [False], None)[0].sum == 0.0
+
+
+class TestIncrease:
+    def test_a_missing_reading_adds_nothing(self) -> None:
+        from hr_statistics import _increase
+
+        assert _increase(None, 5.0, True) == 0.0
+        assert _increase(5.0, None, True) == 0.0
+        assert _increase(None, None, True) == 0.0
+
+
 class TestReadingIncrease:
     def test_every_reading_in_a_bucket_counts_not_only_the_last(self) -> None:
         # Up to 5000 (+4900) and then a fall that reads as a reset (+102): 5002.
@@ -727,3 +864,8 @@ class TestReadingIncrease:
 
     def test_a_purged_corrected_time_still_reaches_the_row_after(self) -> None:
         assert affected_by([900.0, 1200.0], frozenset({300.0}), 0.0) == [True, False]
+
+    def test_without_a_row_before_the_first_a_correction_reaches_its_own_row_and_the_next(
+        self,
+    ) -> None:
+        assert affected_by([300.0, 600.0, 900.0], frozenset({300.0})) == [True, True, False]

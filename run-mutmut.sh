@@ -135,7 +135,7 @@ ARG="${1:-}"
 MODULES=(
     "hr_outliers|tests/test_outliers.py"
     "hr_statistics|tests/test_statistics.py"
-    "hr_sql_utils|tests/test_mariadb.py"
+    "hr_sql_utils|tests/test_sql_utils.py,tests/test_mariadb.py"
     "hr_corrections|tests/test_corrections.py,tests/test_web.py"
     "hr_state|tests/test_state.py"
     "hr_discovery|tests/test_discovery.py"

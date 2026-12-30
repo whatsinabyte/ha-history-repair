@@ -2663,6 +2663,8 @@ class TestZoom:
             ts = now - 6 * 86400 * (1 - index / 300)
             adapter.add_state("sensor.zoom", 2000 + index, ts, "1")
         _goto(page, "/entity/sensor.zoom")
+        # The first load must be over, or a zoom's request is mistaken for it under load.
+        expect(page.locator("#chart-loading")).to_be_hidden()
         return float(page.evaluate(self.SPAN))
 
     def test_spreading_two_fingers_zooms_in(self, page: Any, adapter: FakeAdapter) -> None:

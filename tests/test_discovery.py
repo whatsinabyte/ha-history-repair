@@ -13,6 +13,7 @@ from typing import Any, Self
 
 import pytest
 
+import hr_discovery
 from hr_config import AppConfig, DatabaseConfig, SQLiteConfig
 from hr_discovery import (
     _REQUEST_TIMEOUT,
@@ -289,6 +290,37 @@ class TestDiscoverMqtt:
         discover_mqtt()
         assert transport.request is not None
         assert transport.request.full_url == "http://supervisor/services/mqtt"
+
+
+class TestMalformedPayloads:
+    @pytest.mark.parametrize("data", [["host", "port"], "mysql", 5, None])
+    def test_data_that_is_not_an_object_means_no_discovery(
+        self, monkeypatch: Any, data: object
+    ) -> None:
+        monkeypatch.setenv("SUPERVISOR_TOKEN", "test-token")
+        monkeypatch.setattr(
+            "hr_discovery.urllib.request.urlopen",
+            lambda request, timeout: _FakeResponse({"result": "ok", "data": data}),
+        )
+        assert hr_discovery._query_service("mysql") is None
+
+    @pytest.mark.parametrize(("service", "discover"), [("mysql", "mariadb"), ("mqtt", "mqtt")])
+    def test_a_non_numeric_port_is_logged_with_its_value(
+        self, monkeypatch: Any, caplog: Any, service: str, discover: str
+    ) -> None:
+        monkeypatch.setenv("SUPERVISOR_TOKEN", "test-token")
+        monkeypatch.setattr(
+            "hr_discovery.urllib.request.urlopen",
+            lambda request, timeout: _FakeResponse(
+                {"result": "ok", "data": {"host": "h", "port": "abc"}}
+            ),
+        )
+        with caplog.at_level("DEBUG"):
+            assert getattr(hr_discovery, f"discover_{discover}")() is None
+        assert (
+            caplog.records[-1].getMessage()
+            == f"Discovered {service} service has a non-numeric port: 'abc'"
+        )
 
 
 class TestQueryServiceTransport:
