@@ -10,7 +10,7 @@ the module purity rules.
 
 ## Prerequisites
 
-- Python 3.12 or later (CI tests 3.12 and 3.14, the version the add-on image runs)
+- Python 3.14 (the version the add-on image runs, and the one CI tests)
 - For running tests: nothing else. The unit suite has no database dependency.
 - For the MariaDB/PostgreSQL/MQTT integration suites: Docker or Colima, and
   (for MariaDB) Homebrew — see "The development database" below.
@@ -51,7 +51,7 @@ with `--check` to see what is missing without changing anything. By hand, the
 same is:
 
 ```bash
-python3.12 -m venv .venv-check
+python3.14 -m venv .venv-check
 .venv-check/bin/python -m pip install -r requirements-dev.txt
 ```
 
@@ -298,7 +298,7 @@ it more expensive.
 **The audit row is written before the states UPDATE**, in the same
 transaction. This is the guarantee the whole tool rests on.
 
-**Style.** Python 3.12, line length 100, Ruff-formatted. British spelling in
+**Style.** Python 3.14, line length 100, Ruff-formatted. British spelling in
 prose and identifiers (`serialise`, `normalise`).
 
 **No backwards compatibility burden.** There is no installed user base

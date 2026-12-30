@@ -75,7 +75,7 @@ if [ "${MODE}" = "doctor" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 1. The Python environment. CI tests 3.12 (the oldest supported) and 3.14.
+# 1. The Python environment. CI tests 3.14, the version the add-on image runs.
 # ---------------------------------------------------------------------------
 info "Python environment"
 
@@ -83,14 +83,14 @@ if [ ! -x "${PY}" ]; then
     if [ "${MODE}" = "check" ]; then
         todo "${VENV} does not exist (would run: python3 -m venv ${VENV})"
     else
-        BASE_PYTHON="$(command -v python3.12 || command -v python3 || true)"
+        BASE_PYTHON="$(command -v python3.14 || command -v python3 || true)"
         if [ -z "${BASE_PYTHON}" ]; then
-            echo "  [FAIL] python3 not found; install Python 3.12 or later." >&2
+            echo "  [FAIL] python3 not found; install Python 3.14 or later." >&2
             exit 1
         fi
         version="$("${BASE_PYTHON}" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
-        if ! "${BASE_PYTHON}" -c 'import sys; sys.exit(sys.version_info < (3, 12))'; then
-            echo "  [FAIL] ${BASE_PYTHON} is Python ${version}; this project needs 3.12 or later." >&2
+        if ! "${BASE_PYTHON}" -c 'import sys; sys.exit(sys.version_info < (3, 14))'; then
+            echo "  [FAIL] ${BASE_PYTHON} is Python ${version}; this project needs 3.14 or later." >&2
             exit 1
         fi
         "${BASE_PYTHON}" -m venv "${VENV}"
