@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 
 from hr_models import HourlyExtreme, SensorTraits
 from hr_outliers import (
+    Problem,
     _neighbourhood,
     _robust_deviation,
     _robust_ratio,
@@ -498,3 +499,74 @@ class TestPossibleRange:
         assert _why_wrong(650.0, traits) is None
         assert _why_wrong(250.0, traits) == "impossible atmospheric pressure: too low"
         assert _why_wrong(1200.0, traits) == "impossible atmospheric pressure: too high"
+
+
+class TestScanReportsExactly:
+    """What a listed sensor is reported as, down to the wording and the numbers."""
+
+    @staticmethod
+    def _counter(entity_id: str, jump: float, at: int = 20) -> list[HourlyExtreme]:
+        total, rows = 1000.0, []
+        for hour in range(48):
+            total += 1.0 + hour % 2
+            if hour == at:
+                total += jump
+            rows.append(HourlyExtreme(entity_id, hour * 3600.0, None, None, total))
+        return rows
+
+    def test_a_counter_jump_and_fall_are_described_for_their_own_sensor(self) -> None:
+        rows = self._counter("sensor.up", 100.0) + self._counter("sensor.down", -300.0, 35)
+        down, up = scan_hourly(rows)
+        assert down == Problem("sensor.down", 35 * 3600.0, -298.0, 149.0, "total fell sharply")
+        assert up == Problem("sensor.up", 20 * 3600.0, 101.0, 50.5, "unusually large step")
+
+    def test_a_step_of_exactly_five_times_the_usual_one_is_not_listed(self) -> None:
+        # The usual step is 2.0, so 10.0 is the limit and only more than that counts.
+        assert scan_hourly(self._counter("sensor.x", 9.0)) == []
+        assert [p.value for p in scan_hourly(self._counter("sensor.x", 10.0))] == [11.0]
+
+    def test_a_counter_with_too_few_moving_hours_is_left_alone(self) -> None:
+        rows = self._counter("sensor.x", 100.0)[:25]  # 24 steps, one of them the jump
+        assert [p.value for p in scan_hourly(rows)] == [101.0]
+        assert scan_hourly(rows[:24]) == []  # 23 steps: too few to judge by
+
+    @staticmethod
+    def _measurement() -> list[HourlyExtreme]:
+        rows = [
+            HourlyExtreme("sensor.a", h * 3600.0, 10.0 + h % 3, 20.0 + h % 3, None)
+            for h in range(48)
+        ]
+        rows[10] = HourlyExtreme("sensor.a", 10 * 3600.0, 10.0, 60.0, None)
+        rows[11] = HourlyExtreme("sensor.a", 11 * 3600.0, 10.0, 60.0, None)
+        rows[30] = HourlyExtreme("sensor.a", 30 * 3600.0, -40.0, 22.0, None)
+        return rows
+
+    def test_unusual_hours_name_their_direction_length_and_entity(self) -> None:
+        below, above = scan_hourly(self._measurement())
+        assert below == Problem(
+            "sensor.a", 30 * 3600.0, -40.0, 1.3888888888888888, "far below its usual range"
+        )
+        assert above == Problem(
+            "sensor.a",
+            10 * 3600.0,
+            60.0,
+            1.0555555555555556,
+            "far above its usual range, for 2 hours",
+        )
+
+    def test_a_single_hour_is_not_described_as_a_stretch(self) -> None:
+        rows = self._measurement()
+        rows[11] = HourlyExtreme("sensor.a", 11 * 3600.0, 11.0, 21.0, None)
+        reasons = {p.reason for p in scan_hourly(rows)}
+        assert "far above its usual range" in reasons
+
+    def test_hours_exactly_the_gap_apart_are_one_stretch(self) -> None:
+        rows = self._measurement()
+        rows[11] = HourlyExtreme("sensor.a", 11 * 3600.0, 11.0, 21.0, None)
+        rows[13] = HourlyExtreme("sensor.a", 13 * 3600.0, 10.0, 60.0, None)  # 3 hours on
+        [above] = [p for p in scan_hourly(rows) if "above" in p.reason]
+        assert above.reason.endswith("for 2 hours")
+
+    def test_a_sensor_with_too_few_hours_is_not_judged_against_its_habits(self) -> None:
+        rows = self._measurement()
+        assert [p for p in scan_hourly(rows[:24]) if p.value == -40.0] == []

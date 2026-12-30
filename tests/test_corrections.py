@@ -78,7 +78,14 @@ class TestValidateNewValue:
 
     @pytest.mark.parametrize(
         ("typed", "saved"),
-        [("21,5", "21.5"), ("-0,25", "-0.25"), (",5", ".5"), (" 1,000 ", "1.000")],
+        [
+            ("21,5", "21.5"),
+            ("-0,25", "-0.25"),
+            ("+21,5", "+21.5"),
+            ("+,5", "+.5"),
+            (",5", ".5"),
+            (" 1,000 ", "1.000"),
+        ],
     )
     def test_a_decimal_comma_is_saved_as_a_point(self, typed: str, saved: str) -> None:
         assert validate_new_value(typed) == saved
@@ -216,15 +223,26 @@ class TestNormaliseNote:
         result = normalise_note(note)
         assert result is None or len(result) <= MAX_NOTE_LENGTH
 
+    def test_a_note_that_is_not_text_is_refused_with_a_reason(self) -> None:
+        with pytest.raises(ValidationError) as excinfo:
+            normalise_note(5)  # type: ignore[arg-type]
+        assert str(excinfo.value) == "The note must be text."
+
     @pytest.mark.parametrize("note", [None, "", "   ", "\n\t "])
     def test_blank_notes_become_null(self, note: str | None) -> None:
         assert normalise_note(note) is None
 
 
 class TestStateRowId:
+    @pytest.mark.parametrize("state_id", [1, "1", 2**63 - 1, str(2**63 - 1)])
+    def test_the_smallest_and_largest_row_ids_are_accepted(self, state_id: object) -> None:
+        from hr_corrections import _state_row_id
+
+        assert _state_row_id(state_id) == int(state_id)  # type: ignore[call-overload]
+
     @pytest.mark.parametrize(
         "state_id",
-        [1.9, 2.0, True, False, "٢", "２", "1.5", " 2", "0x2", [2], 2**63, "9" * 30, -1],
+        [1.9, 2.0, True, False, "٢", "２", "1.5", " 2", "0x2", [2], 2**63, "9" * 30, -1, 0, "0"],
     )
     def test_only_a_whole_number_or_ascii_digits_names_a_row(
         self, adapter: FakeAdapter, state_id: object

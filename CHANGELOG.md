@@ -15,6 +15,9 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - The database test suites also run randomly generated sensors, corrections and restores,
   comparing every stored row with a rebuild from the readings.
+- Unit tests now pin what mutation testing showed to be unchecked: the statistics edge cases,
+  attribute and unit reading, discovery payloads, decimal commas, row id limits and the exact
+  wording of the problem scan.
 
 ## [0.2.1] - 2026-12-30
 
