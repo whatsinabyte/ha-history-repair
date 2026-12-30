@@ -42,6 +42,7 @@ from hr_db import (
 )
 from hr_mariadb import MariaDBAdapter
 from hr_models import Quality, SensorType
+from random_scenarios import SEEDS, run_case
 from sparse_scenarios import SCENARIOS, Rig
 
 TEMPERATURE = "sensor.living_room_temperature"
@@ -2641,3 +2642,9 @@ class TestSparseSensors:
         self, rig: _SparseRig, scenario: Any
     ) -> None:
         scenario(rig)
+
+    @pytest.mark.parametrize("seed", SEEDS)
+    def test_random_sensors_and_corrections_match_a_rebuild(
+        self, rig: _SparseRig, seed: int
+    ) -> None:
+        run_case(rig, seed)

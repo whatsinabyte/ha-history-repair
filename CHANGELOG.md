@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Correcting a counter's reading so that the next one is lower, when the five-minute rows
+  between them have been purged, left the fall out of every later total: the first row
+  that is left was not rebuilt.
+
+### Changed
+- The database test suites also run randomly generated sensors, corrections and restores,
+  comparing every stored row with a rebuild from the readings.
+
 ## [0.2.1] - 2026-12-30
 
 ### Fixed

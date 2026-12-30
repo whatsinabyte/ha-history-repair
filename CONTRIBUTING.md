@@ -197,6 +197,12 @@ HR_TEST_DSN=mysql://hatest:hatest@127.0.0.1:3399/ha_test \
   .venv-check/bin/python -m pytest -q
 ```
 
+The sparse-sensor suites also run randomly generated sensors, corrections and restores
+against each database and compare every stored statistics row with a rebuild from the
+readings (`tests/random_scenarios.py`). A failure names its seed and what was generated, so
+it can be replayed. 25 cases run by default; `HR_RANDOM_CASES=1000` runs more, which is how
+rarer cases turn up.
+
 The database-backed suites refuse to run against any database whose name does
 not begin with `ha_test`, so a mistyped DSN cannot damage real history.
 

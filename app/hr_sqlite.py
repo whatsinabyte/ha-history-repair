@@ -1355,6 +1355,12 @@ class SQLiteAdapter(DatabaseAdapter):
                 for row in rows
                 if row.start_ts >= first and (last is None or row.start_ts <= last)
             )
+            if last is not None:
+                # With the next state's own row purged, the first one left after it is
+                # where the change shows.
+                after = [row.start_ts for row in rows if row.start_ts >= last]
+                if after:
+                    marked.add(min(after))
         return frozenset(marked)
 
     def _cascade_table(
