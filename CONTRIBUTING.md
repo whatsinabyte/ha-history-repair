@@ -85,7 +85,7 @@ One-time setup:
 
 ```bash
 brew install mariadb
-uv venv --python 3.13 .venv-ha-schema
+uv venv --python 3.14 .venv-ha-schema
 VIRTUAL_ENV=.venv-ha-schema uv pip install -r requirements-ha-schema.txt
 ```
 
