@@ -6,13 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-30
+
 ### Fixed
+
+Found by bug-hunt reviews of the data layer, the statistics arithmetic, the web layer and the front end.
+
 - Correcting an old counter reading whose 5-minute rows were already purged no longer drops the rise made in the purged gap from every later total: the first surviving row now counts the readings since the hourly total it continues from.
 - Restoring several corrections of the same counter reading in one go no longer leaves the later running totals off: the value the totals were built from is now the newest correction's, in all three adapters. A state row id too large for the database is refused with a 400 instead of failing with a 500.
 - An infinite `days` value in a request body is refused with a 400 instead of failing with a 500, and a detection threshold of 0 is used as given instead of being replaced by the default.
-
-Found by bug-hunt reviews of the data layer, the statistics arithmetic and the web layer.
-
 - Correcting a counter spike that was not the last reading in its five-minute bucket (a meter
   that reports every few seconds) left the total about the size of the spike too high. The
   total is now rebuilt from every reading, as Home Assistant does, so only a real adjustment
@@ -47,7 +49,6 @@ Found by bug-hunt reviews of the data layer, the statistics arithmetic and the w
   would have cut the app off from its database, Home Assistant and the broker if enforced.
 - Correcting the first reading of a counter's first bucket (or hour, when the five-minute
   rows are gone) no longer resets that total to zero: it is what its readings add.
-
 - **Sensors that report less often than every five minutes** (Zigbee, slow meters) kept
   the wrong value in the statistics after a correction. Home Assistant holds a reading
   in every 5-minute bucket until the next one arrives; only two buckets were rebuilt, so
@@ -100,8 +101,9 @@ Found by bug-hunt reviews of the data layer, the statistics arithmetic and the w
   96%. The database tests were skipped in CI before. New tests cover the start-up code
   (31% to 99%), Home Assistant's adjust-total command and the refusal paths of
   adjust-total and its undo, and the onboarding page's failure paths.
-- The tests run on Python 3.14 as well as 3.12, and CI checks that the add-on image
-  runs a version the tests cover. CI actions are pinned to commits, jobs declare
+- The tests run on Python 3.14, the version the add-on image runs, and CI checks that the
+  image still runs it. The workflow runs on Ubuntu 24.04 and retries a stalled browser
+  install; the Home Assistant schema it builds from is 2026.12.3. CI actions are pinned to commits, jobs declare
   their permissions, and a coverage floor is enforced.
 - Developer tooling: a `Makefile`, a pre-commit configuration that CI also runs,
   `dev/setup.sh` with `--check` and `--doctor`, and `.editorconfig`. The statistics
