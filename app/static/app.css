@@ -672,6 +672,7 @@ pre.snippet {
 /* ── range editor ───────────────────────────────────────────────────── */
 
 .edge { margin-bottom: 8px; }
+.edge .readout { gap: 10px; }
 .edge-steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 4px; }
 .edge-steps button { min-height: 44px; font-size: 20px; line-height: 1; padding: 0; touch-action: manipulation; }
 .choice { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; border: 0; padding: 0; margin-inline: 0; }
@@ -835,7 +836,12 @@ body.embed .topbar, body.embed .banner, body.embed .sidebar,
 body.embed #picker-toggle, body.embed #close-entity { display: none; }
 body.embed main { padding: 0 18px 8px; margin: 0 !important; }
 body.embed .workspace { display: block; }
-body.embed .workspace-main { border: 0; box-shadow: none; padding: 10px 0; }
+/* The same 20px (14px on a phone) the correction panel below it has, so the title, the
+   graph and the lists do not sit against the edge of their block. */
+body.embed .workspace-main { border: 0; box-shadow: none; padding: 10px 20px; }
+@media (max-width: 640px) {
+  body.embed .workspace-main { padding-left: 14px; padding-right: 14px; }
+}
 body.embed .toast { display: none; }
 body.embed #not-a-problem { display: none !important; }
 body.embed .panel {

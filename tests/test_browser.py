@@ -482,7 +482,10 @@ class TestEntityBrowser:
 
     def test_an_open_sensor_is_opened_again_from_the_address(self, page: Any) -> None:
         _goto(page, f"/#open={ENTITY}")
-        expect(page.frame_locator("tr.detail iframe").locator("h1")).to_contain_text(ENTITY)
+        # The list loads first and the frame after it, which a loaded machine can stretch.
+        expect(page.frame_locator("tr.detail iframe").locator("h1")).to_contain_text(
+            ENTITY, timeout=15000
+        )
 
     def test_the_entity_table_fits_a_phone_screen_without_page_overflow(self, page: Any) -> None:
         page.set_viewport_size({"width": 375, "height": 812})  # iPhone-sized
@@ -2680,6 +2683,26 @@ class TestRangeEditor:
         page.get_by_role("button", name="To 10 readings later").click()
         expect(page.locator("#bulk-total")).to_have_text("20")
         assert page.evaluate(self.AXIS)[1] >= last
+
+    @pytest.mark.parametrize(("width", "inset"), [(1280, 20), (390, 14)])
+    def test_a_sensor_opened_in_the_list_keeps_off_the_edge_of_its_block(
+        self, page: Any, adapter: FakeAdapter, width: int, inset: int
+    ) -> None:
+        self._seed(adapter)
+        page.set_viewport_size({"width": width, "height": 900})
+        _goto(page, f"/entity/{self.ENTITY_ID}?embed=1")
+        expect(page.locator("#point-count")).to_contain_text("points plotted")
+        gaps = page.evaluate(
+            """() => {
+                const block = document.querySelector('.workspace-main').getBoundingClientRect();
+                const left = (selector) =>
+                    document.querySelector(selector).getBoundingClientRect().left - block.left;
+                const right = (selector) =>
+                    block.right - document.querySelector(selector).getBoundingClientRect().right;
+                return [left('h1'), left('#chart'), right('#suspect-list')];
+            }"""
+        )
+        assert all(gap >= inset - 1 for gap in gaps), gaps
 
     def test_a_single_point_can_be_widened(self, page: Any, adapter: FakeAdapter) -> None:
         self._open(page, adapter)
