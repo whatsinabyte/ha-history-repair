@@ -433,6 +433,28 @@ class TestEntityBrowser:
         page.click(f"a[href*='{ENTITY}']")
         expect(page.locator("tr.detail .detail-title")).to_contain_text("living")
 
+    @pytest.mark.parametrize("width", [375, 1200])
+    def test_the_bar_with_the_close_button_stays_in_view_while_the_sensor_is_read(
+        self, page: Any, width: int
+    ) -> None:
+        # On a phone the row is a card; on a desktop it is a table row, whose scroll wrapper
+        # must not become the thing the bar sticks to.
+        page.set_viewport_size({"width": width, "height": 500})
+        _goto(page, "/")
+        page.click(f"a[href*='{ENTITY}']")
+        expect(
+            page.frame_locator("tr.detail iframe, li.detail iframe").locator("h1")
+        ).to_be_visible()
+        bar = page.locator(".detail .detail-bar")
+        page.evaluate(
+            "() => { const d = document.querySelector('.detail');"
+            " const r = d.getBoundingClientRect();"
+            " d.querySelector('iframe').style.height = '2000px';"
+            " window.scrollTo(0, window.scrollY + r.top + 600); }"
+        )
+        top = bar.evaluate("el => el.getBoundingClientRect().top")
+        assert -1 <= top <= 4, f"the bar scrolled out of view (top {top}px)"
+
     def test_the_close_button_is_on_the_right_and_large_enough_on_a_phone(self, page: Any) -> None:
         page.set_viewport_size({"width": 375, "height": 812})
         _goto(page, "/")
@@ -2323,6 +2345,36 @@ CONTRAST_JS = """
 
 
 class TestProblemScan:
+    @pytest.mark.parametrize("width", [375, 1200])
+    def test_the_bar_with_the_close_button_stays_in_view_in_the_problem_list(
+        self, page: Any, adapter: FakeAdapter, width: int
+    ) -> None:
+        entity_id = "sensor.scanned"
+        adapter.add_entity(entity_id, SensorType.MEASUREMENT)
+        adapter.add_statistics_metadata(entity_id, mean_type=1, has_sum=False)
+        first = (time.time() // 3600 - 200) * 3600
+        adapter.add_state(entity_id, 800, first, "20.0")
+        for hour in range(48):
+            high = 900.0 if hour == 10 else 21.0 + hour % 4
+            adapter.add_hourly_statistics(
+                entity_id, first + hour * 3600, mean=20.0, min=19.0, max=high
+            )
+        adapter.add_state(entity_id, 801, first + 10 * 3600 + 60, "900.0")
+        page.set_viewport_size({"width": width, "height": 500})
+        _goto(page, "/")
+        page.click("#unusual-toggle")
+        page.locator("#problem-list a.entity-link").click()
+        expect(page.frame_locator("#problem-list iframe").locator("h1")).to_be_visible()
+        page.evaluate(
+            "() => { const d = document.querySelector('#problem-list .detail');"
+            " d.querySelector('iframe').style.height = '2000px';"
+            " window.scrollTo(0, window.scrollY + d.getBoundingClientRect().top + 600); }"
+        )
+        top = page.locator("#problem-list .detail-bar").evaluate(
+            "el => el.getBoundingClientRect().top"
+        )
+        assert -1 <= top <= 4, f"the bar scrolled out of view (top {top}px)"
+
     def test_a_problem_links_to_the_graph_around_it(self, page: Any, adapter: FakeAdapter) -> None:
         entity_id = "sensor.scanned"
         adapter.add_entity(entity_id, SensorType.MEASUREMENT)

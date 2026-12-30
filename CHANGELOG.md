@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- The bar with the Close button above a sensor opened from the Entities table now stays in view while the sensor is read. It scrolled away with the page, because the table's wrapper had become the thing it stuck to.
 - Correcting a counter's reading so that the next one is lower, when the five-minute rows
   between them have been purged, left the fall out of every later total: the first row
   that is left was not rebuilt.
