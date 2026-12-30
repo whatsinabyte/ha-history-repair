@@ -15,6 +15,7 @@ All notable changes to this project are documented here. The format follows
   that is left was not rebuilt.
 
 ### Changed
+- The heading of the correction panels keeps its Close button at the right, on the same line, with the cross the other Close button has; a long heading no longer drops it to a line of its own at the left. In the side sheet the heading stays in view while the form scrolls under it.
 - A sensor opened inside the list had no padding at its left and right: its title, controls, graph
   and suspects sat against the edge of their block, while the correction panel below them did not.
   They now have the panel's 20 px (14 px on a phone).

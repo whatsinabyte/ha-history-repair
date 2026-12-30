@@ -457,6 +457,24 @@ body.range-selecting .workspace-main {
 
 .panel[hidden] { display: none; }
 
+/* The heading and its Close button: one line, the button always at the right, and in
+   view while the sheet scrolls under it. A long heading shrinks and wraps; it never
+   pushes the button onto a line of its own. */
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  position: sticky;
+  top: -20px; /* the sheet's own top padding, which sticky offsets count from */
+  z-index: 3;
+  margin: -20px -20px 8px;
+  padding: 20px 20px 8px;
+  background: var(--surface);
+}
+.panel-head h2 { flex: 1; min-width: 0; }
+.panel-head button { flex: none; white-space: nowrap; }
+
 /* A field scrolled to on focus must not end up under the pinned button. */
 .panel { scroll-padding-bottom: 140px; }
 
@@ -750,7 +768,9 @@ details.more summary { cursor: pointer; color: var(--text-dim); margin-bottom: 8
   .panel form { margin-top: 8px !important; }
   .banner { font-size: 12px; padding-top: 5px; padding-bottom: 5px; }
   .panel { padding-left: 14px; padding-right: 14px; }
-  .panel .spread button { padding: 3px 10px; }
+  .panel-head { top: -10px; margin: -10px -14px 6px; padding: 10px 14px 6px; }
+  #bulk-panel .panel-head { top: -6px; margin-top: -6px; padding-top: 6px; }
+  .panel-head button { padding: 3px 10px; }
   #bulk-panel { max-height: 65vh; padding-top: 6px; }
   body:has(#bulk-panel:not([hidden])) { padding-bottom: 65vh; }
   .edge { margin-bottom: 6px; }
@@ -856,6 +876,8 @@ body.embed .panel {
   border-radius: 8px;
   box-shadow: none;
 }
+/* Inside the list the frame is as tall as its content, so there is nothing to scroll under. */
+body.embed .panel-head { position: static; margin: 0 0 8px; padding: 0; }
 body.embed .panel-actions { position: static; margin: 0; padding: 10px 0 0; }
 
 /* A phone shows each table row as a card, so the open sensor is a plain block
