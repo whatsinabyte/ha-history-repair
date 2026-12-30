@@ -80,7 +80,11 @@ jobs:
         timeout-minutes: 20
         run: |
           # The system libraries come from Ubuntu's mirror through apt, which now and then
-          # crawls or stalls; a stalled attempt is cut off and tried again.
+          # crawls or stalls; a stalled attempt is cut off and tried again. Cutting an
+          # attempt off kills Playwright but not the apt-get it started, which keeps the
+          # package lock; without a lock timeout the next attempts fail at once on it
+          # ("Could not get lock") instead of waiting for it to finish.
+          echo 'DPkg::Lock::Timeout "600";' | sudo tee /etc/apt/apt.conf.d/99lock-wait > /dev/null
           for attempt in 1 2 3; do
             if timeout 300 playwright install --with-deps chromium webkit; then exit 0; fi
             echo "Attempt $attempt did not finish; trying again."
@@ -173,7 +177,11 @@ jobs:
         timeout-minutes: 20
         run: |
           # The system libraries come from Ubuntu's mirror through apt, which now and then
-          # crawls or stalls; a stalled attempt is cut off and tried again.
+          # crawls or stalls; a stalled attempt is cut off and tried again. Cutting an
+          # attempt off kills Playwright but not the apt-get it started, which keeps the
+          # package lock; without a lock timeout the next attempts fail at once on it
+          # ("Could not get lock") instead of waiting for it to finish.
+          echo 'DPkg::Lock::Timeout "600";' | sudo tee /etc/apt/apt.conf.d/99lock-wait > /dev/null
           for attempt in 1 2 3; do
             if timeout 300 .venv-check/bin/playwright install --with-deps chromium webkit; then exit 0; fi
             echo "Attempt $attempt did not finish; trying again."
