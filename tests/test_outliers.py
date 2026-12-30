@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 
 from hr_models import HourlyExtreme, SensorTraits
 from hr_outliers import (
+    Candidate,
     Problem,
     _neighbourhood,
     _robust_deviation,
@@ -570,3 +571,282 @@ class TestScanReportsExactly:
     def test_a_sensor_with_too_few_hours_is_not_judged_against_its_habits(self) -> None:
         rows = self._measurement()
         assert [p for p in scan_hourly(rows[:24]) if p.value == -40.0] == []
+
+
+class TestCounterSpikeHelpers:
+    @pytest.mark.parametrize(
+        ("step", "following", "undone"),
+        [
+            (10.0, -10.0, True),
+            (10.0, -8.0, True),  # exactly a fifth short
+            (10.0, -12.0, True),  # exactly a fifth over
+            (10.0, -7.0, False),
+            (10.0, -13.0, False),
+            (10.0, 10.0, False),
+            (10.0, 0.0, False),
+            (-10.0, 10.0, True),
+        ],
+    )
+    def test_a_step_is_undone_within_a_fifth(
+        self, step: float, following: float, undone: bool
+    ) -> None:
+        from hr_outliers import _reverses
+
+        assert _reverses(step, following) is undone
+
+    def test_an_idle_counter_spike_is_scored_by_its_size_against_the_reading(self) -> None:
+        from hr_outliers import IDLE_SPIKE_SCALE, _idle_spike
+
+        readings = [Reading(value=v, ts=float(i)) for i, v in enumerate([100.0, 150.0, 100.0])]
+        increments = [50.0, -50.0]
+        assert _idle_spike(increments, readings, 0) == IDLE_SPIKE_SCALE * 50.0 / 100.0
+        # The last step has nothing after it to be undone by.
+        assert _idle_spike(increments, readings, 1) == 0.0
+        # A step that is not undone scores nothing.
+        assert _idle_spike([50.0, 50.0], readings, 0) == 0.0
+
+    def test_a_spike_from_zero_is_infinitely_far_out(self) -> None:
+        from hr_outliers import _idle_spike
+
+        readings = [Reading(value=v, ts=float(i)) for i, v in enumerate([0.0, 5.0, 0.0])]
+        assert _idle_spike([5.0, -5.0], readings, 0) == float("inf")
+
+    def test_a_step_is_only_judged_when_over_five_times_the_usual_one(self) -> None:
+        steady = [float(i) for i in range(9)]  # eight moving steps of 1
+        over = detect_counter_outliers(_readings(*steady, 14.0), threshold=0.0)
+        assert 14.0 in [c.value for c in over]
+        exactly = detect_counter_outliers(_readings(*steady, 13.0), threshold=0.0)
+        assert 13.0 not in [c.value for c in exactly]
+
+    def test_with_fewer_than_eight_moving_steps_every_step_is_judged(self) -> None:
+        spiked = detect_counter_outliers(_readings(0.0, 1.0, 2.0, 30.0, 4.0, 5.0, 6.0), 3.0)
+        assert 30.0 in [c.value for c in spiked]
+
+
+class TestSuggestionHelpers:
+    @pytest.mark.parametrize(
+        ("value", "decimals"),
+        [
+            (20.0, 0),
+            (0.0, 0),
+            (21.5, 1),
+            (1.2345, 3),
+            (0.5, 1),
+            (0.00015, 5),
+            (0.0001234, 6),
+            (-0.00015, 5),
+        ],
+    )
+    def test_decimals_follow_the_value(self, value: float, decimals: int) -> None:
+        from hr_outliers import _decimals
+
+        assert _decimals(value) == decimals
+
+    def test_one_neighbour_is_the_suggestion_and_none_is_no_suggestion(self) -> None:
+        from hr_outliers import _interpolate
+
+        a, b = Reading(value=4.0, ts=0.0), Reading(value=9.0, ts=10.0)
+        assert _interpolate(5.0, a, None) == 4.0
+        assert _interpolate(5.0, None, b) == 9.0
+        assert _interpolate(5.0, None, None) is None
+        assert _interpolate(5.0, a, Reading(value=9.0, ts=0.0)) == 4.0
+        assert _interpolate(2.0, a, b) == 5.0
+
+    def test_a_value_between_its_neighbours_is_a_step_not_a_suspect(self) -> None:
+        readings = _readings(10.0, 10.0, 15.0, 20.0, 20.0)
+        for value in (10.0, 20.0):  # exactly on a neighbour is still between
+            moved = [*readings]
+            moved[2] = Reading(value=value, ts=readings[2].ts)
+            assert rank_suspects(moved, [Candidate(readings[2].ts, value, 9.0)]) == []
+
+    def test_the_last_reading_can_be_a_suspect_and_the_first_too(self) -> None:
+        readings = _readings(500.0, 10.0, 11.0, 12.0, 900.0)
+        found = rank_suspects(
+            readings, [Candidate(readings[0].ts, 500.0, 9.0), Candidate(readings[4].ts, 900.0, 9.0)]
+        )
+        assert [(s.value, s.suggested, s.departure) for s in found] == [
+            (900.0, 12.0, 888.0),
+            (500.0, 10.0, 490.0),
+        ]
+
+    def test_departure_is_the_distance_below_as_well_as_above(self) -> None:
+        readings = _readings(10.0, 10.0, -50.0, 10.0, 10.0)
+        [suspect] = rank_suspects(readings, [Candidate(readings[2].ts, -50.0, 9.0)])
+        assert (suspect.suggested, suspect.departure) == (10.0, 60.0)
+
+    def test_an_error_code_does_not_depend_on_where_the_limits_are(self) -> None:
+        from hr_outliers import _why_wrong
+
+        traits = SensorTraits("humidity", "%")
+        assert _why_wrong(-0.5, traits) is None
+        assert _why_wrong(100.5, traits) is None
+        assert _why_wrong(-0.6, traits) == "impossible humidity: too low"
+        assert _why_wrong(100.6, traits) == "impossible humidity: too high"
+        assert _why_wrong(-127.0, SensorTraits("temperature", "°C")) == "error code -127"
+        assert _why_wrong(-127.0, SensorTraits(None, None)) is None
+
+
+class TestScanThresholds:
+    @staticmethod
+    def _rows(
+        mins: list[float | None], maxes: list[float | None], entity_id: str = "sensor.a"
+    ) -> list[HourlyExtreme]:
+        return [
+            HourlyExtreme(entity_id, h * 3600.0, lo, hi, None)
+            for h, (lo, hi) in enumerate(zip(mins, maxes, strict=True))
+        ]
+
+    def test_exactly_a_day_of_hours_is_enough_to_judge_by(self) -> None:
+        highs = [20.0] * 23 + [60.0]
+        assert [p.value for p in scan_hourly(self._rows([10.0] * 24, highs))] == [60.0]
+        assert scan_hourly(self._rows([10.0] * 23, highs[:23])) == []
+
+    def test_a_missing_extreme_on_either_side_leaves_too_little_to_judge_by(self) -> None:
+        # 30 maxima but only 20 minima: the minima cannot say what is usual.
+        mins: list[float | None] = [10.0] * 20 + [None] * 10
+        maxes: list[float | None] = [20.0] * 29 + [60.0]
+        assert scan_hourly(self._rows(mins, maxes)) == []
+
+    def test_a_flat_sensor_is_judged_against_a_tenth_of_its_level(self) -> None:
+        [problem] = scan_hourly(self._rows([20.0] * 30, [20.0] * 29 + [25.0]))
+        assert problem.score == 2.5  # (25 - 20) / (20 * 0.1)
+
+    def test_a_flat_sensor_at_zero_is_judged_against_one(self) -> None:
+        [problem] = scan_hourly(self._rows([0.0] * 30, [0.0] * 29 + [5.0]))
+        assert problem.score == 5.0
+
+    def test_the_usual_range_leaves_out_the_top_and_bottom_two_percent(self) -> None:
+        # 100 hours: the two highest and two lowest are the edges, not the usual range.
+        highs = [20.0 + h % 5 for h in range(100)]
+        highs[0] = highs[1] = 50.0
+        found = scan_hourly(self._rows([10.0] * 100, highs))
+        assert [(p.value, p.reason) for p in found] == [
+            (50.0, "far above its usual range, for 2 hours")
+        ]
+
+
+class TestScanScoring:
+    @staticmethod
+    def _rows(mins: list[float], maxes: list[float]) -> list[HourlyExtreme]:
+        return [
+            HourlyExtreme("sensor.a", h * 3600.0, lo, hi, None)
+            for h, (lo, hi) in enumerate(zip(mins, maxes, strict=True))
+        ]
+
+    def test_a_hour_exactly_one_range_beyond_the_usual_is_not_listed(self) -> None:
+        rows = self._rows([10.0] * 48, [20.0] * 47 + [30.0])
+        assert scan_hourly(rows) == []
+        rows = self._rows([10.0] * 48, [20.0] * 47 + [30.5])
+        assert [p.value for p in scan_hourly(rows)] == [30.5]
+
+    def test_the_worst_hour_of_a_low_stretch_is_the_lowest(self) -> None:
+        mins = [10.0 + h % 3 for h in range(48)]
+        mins[10], mins[11] = -40.0, -60.0
+        [problem] = scan_hourly(self._rows(mins, [20.0 + h % 3 for h in range(48)]))
+        assert (problem.ts, problem.value) == (11 * 3600.0, -60.0)
+
+    def test_a_tight_middle_half_sets_the_scale_when_it_is_the_narrower_measure(self) -> None:
+        highs = [10.2, 10.2, 10.1, 10.1, 10.2, 10.2, 10.1, 10.2, 10.1, 10.1, 10.1, 10.1]
+        highs += [10.1] * 7 + [15.0, 10.2, 10.3, 10.1, 10.2, 10.1, 10.1, 10.2, 10.2, 10.1, 10.1]
+        highs += [10.1, 10.1, 10.2, 10.1, 10.2, 10.6, 10.1, 10.1, 10.1, 10.1, 10.1, 10.1, 10.1]
+        highs += [10.2, 10.1, 10.1, 10.1, 10.2]
+        assert len(highs) == 48
+        [problem] = scan_hourly(self._rows([10.0] * 48, highs))
+        assert problem.score == pytest.approx(8.0)
+
+    def test_the_lower_quartile_of_the_minima_sets_the_scale_of_a_high_hour(self) -> None:
+        mins = [20.2, 23, 21, 20, 20, 20.1, 21, 20.2, 20.1, 20, 20.5, 21, 20, 20.5, 20.1, 20.1]
+        mins += [20.1, 21, 20.1, 20.5, 21, 20.1, 20.2, 23, 20.5, 20.2, 20, 20.5, 20, 20.5, 20.2]
+        mins += [20, 20.2, 20.5, 20, 20, 20.2, 20.1, 21, 20.5, 21, 23, 20.5, 20.5, 20, 20, 20.2]
+        mins += [20]
+        maxes = [23, 23.1, 21.2, 21, 20.1, 20.2, 22, 20.7, 20.3, 20.5, 21.5, 22, 21, 21.0, 20.6]
+        maxes += [20.3, 21.1, 21.5, 20.3, 21.0, 21.1, 20.3, 25.2, 28, 20.7, 20.7, 20.1, 20.7, 21]
+        maxes += [20.7, 20.7, 20.1, 20.3, 25.5, 25, 20.5, 25.2, 20.2, 21.2, 21.5, 21.2, 24, 20.6]
+        maxes += [20.7, 25, 25, 20.3, 25]
+        assert len(mins) == len(maxes) == 48
+        assert [(p.value, round(p.score, 3)) for p in scan_hourly(self._rows(mins, maxes))] == [
+            (28.0, 1.053)
+        ]
+
+
+class TestCounterScanScoring:
+    @staticmethod
+    def _rows(steps: list[float]) -> list[HourlyExtreme]:
+        total, rows = 1000.0, [HourlyExtreme("sensor.c", 0.0, None, None, 1000.0)]
+        for hour, step in enumerate(steps, start=1):
+            total += step
+            rows.append(HourlyExtreme("sensor.c", hour * 3600.0, None, None, total))
+        return rows
+
+    def test_the_usual_step_skips_the_top_two_percent_of_the_moving_ones(self) -> None:
+        # 100 moving steps: the usual one is the third largest, 3, so 15 is the limit.
+        steps = [1.0] * 96 + [2.0, 3.0, 12.0, 17.0]
+        [problem] = scan_hourly(self._rows(steps))
+        assert (problem.value, problem.score) == (17.0, 17.0 / 3.0)
+
+    def test_a_spike_that_goes_straight_back_is_one_problem_at_its_largest_step(self) -> None:
+        steps = [1.0] * 98 + [100.0, -90.0]
+        [problem] = scan_hourly(self._rows(steps))
+        assert (problem.value, problem.reason) == (100.0, "unusually large step")
+
+    def test_a_small_rise_is_still_a_rise_and_not_a_fall(self) -> None:
+        steps = [0.01] * 100 + [0.5]
+        [problem] = scan_hourly(self._rows(steps))
+        assert problem.reason == "unusually large step"
+
+
+class TestCounterSpikeTail:
+    def test_a_step_between_five_and_ten_times_the_lower_quartile_is_not_judged(self) -> None:
+        # Moving steps 1, 1, 2, 2, 2, 2, 2, 7: the quartile is 2, so only steps over 10 count.
+        values = [0.0]
+        for step in (1, 1, 2, 2, 2, 2, 2, 7):
+            values.append(values[-1] + step)
+        assert detect_counter_outliers(_readings(*values), threshold=0.0) == []
+
+    def test_a_counter_with_few_steps_has_no_standard_to_skip_by(self) -> None:
+        assert detect_counter_outliers(_readings(0.0, 1.0, 2.0, 3.0, 4.0), threshold=0.0)
+
+    def test_a_suspect_between_its_neighbours_does_not_hide_an_earlier_one(self) -> None:
+        readings = _readings(10.0, 10.0, 500.0, 10.0, 10.0, 15.0, 20.0, 20.0)
+        found = rank_suspects(
+            readings,
+            [Candidate(readings[2].ts, 500.0, 9.0), Candidate(readings[5].ts, 15.0, 9.0)],
+        )
+        assert [s.value for s in found] == [500.0]
+
+    def test_no_decimals_without_a_finite_number(self) -> None:
+        from hr_outliers import _decimals
+
+        assert _decimals(float("inf")) == 0
+
+    def test_two_readings_that_do_not_move_do_not_undo_each_other(self) -> None:
+        from hr_outliers import _reverses
+
+        assert _reverses(0.0, 0.0) is False
+
+
+class TestScanSkipsMissingExtremes:
+    @staticmethod
+    def _rows(mins: list[float | None], maxes: list[float | None]) -> list[HourlyExtreme]:
+        return [
+            HourlyExtreme("sensor.a", h * 3600.0, lo, hi, None)
+            for h, (lo, hi) in enumerate(zip(mins, maxes, strict=True))
+        ]
+
+    def test_an_hour_without_a_maximum_does_not_end_the_search_for_high_ones(self) -> None:
+        maxes: list[float | None] = [None] * 5 + [20.0] * 42 + [60.0]
+        [problem] = scan_hourly(self._rows([10.0] * 48, maxes))
+        assert problem.value == 60.0
+
+    def test_an_hour_without_a_minimum_does_not_end_the_search_for_low_ones(self) -> None:
+        mins: list[float | None] = [None] * 5 + [10.0] * 42 + [-40.0]
+        [problem] = scan_hourly(self._rows(mins, [20.0] * 48))
+        assert problem.value == -40.0
+
+    def test_the_usual_step_of_a_short_counter_skips_only_its_largest(self) -> None:
+        total, rows = 1000.0, [HourlyExtreme("sensor.c", 0.0, None, None, 1000.0)]
+        for hour, step in enumerate([1.0] * 44 + [2.0, 3.0, 4.0, 17.0], start=1):
+            total += step
+            rows.append(HourlyExtreme("sensor.c", hour * 3600.0, None, None, total))
+        # The usual step is the second largest, 4, so 20 is the limit and 17 is under it.
+        assert scan_hourly(rows) == []

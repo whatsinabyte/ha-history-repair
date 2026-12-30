@@ -163,6 +163,11 @@ class TestWindowSteps:
         # Now 1, 3 kWh; before 1, then 5000 Wh = 5 kWh.
         assert window_steps(rows, {10.0: "5000"}, True) == (2.0, 4.0)
 
+    def test_a_fall_is_only_a_reset_when_the_total_is_increasing(self) -> None:
+        rows = self._rows((0.0, "100"), (10.0, "40"), (20.0, "50"))
+        assert window_steps(rows, {}, True) == (50.0, 50.0)
+        assert window_steps(rows, {}, False) == (-50.0, -50.0)
+
     def test_a_reading_that_was_not_a_number_is_left_out_of_the_old_run(self) -> None:
         rows = self._rows((0.0, "100"), (10.0, "103"))
         assert window_steps(rows, {10.0: "unavailable"}, True) == (3.0, 0.0)
