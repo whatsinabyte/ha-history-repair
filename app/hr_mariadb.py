@@ -7,12 +7,14 @@ metadata_id foreign key into states_meta.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -47,7 +49,16 @@ from hr_models import (
     StatisticsMetadata,
     StatisticsRow,
 )
-from hr_sql_utils import device_class_of, escape_like, source_of, statistics_value, to_float
+from hr_sql_utils import (
+    device_class_of,
+    effective_sensor_type,
+    escape_like,
+    is_total_increasing,
+    source_of,
+    statistics_value,
+    to_float,
+    window_steps,
+)
 from hr_statistics import (
     HOURLY_SECONDS,
     SHORT_TERM_SECONDS,
@@ -55,6 +66,7 @@ from hr_statistics import (
     MeasurementBucket,
     Reading,
     affected_by,
+    amend_partial_hour,
     bucket_start,
     recompute_short_term,
     shift_totals,
@@ -67,6 +79,11 @@ _LOGGER = logging.getLogger(__name__)
 _ER_LOCK_WAIT_TIMEOUT = 1205
 _ER_LOCK_DEADLOCK = 1213
 _ER_NO_SUCH_TABLE = 1146
+# Another transaction changed the row since this one's snapshot (the recorder writes
+# the same table). Nothing was written; reading again and retrying is the remedy.
+_ER_CHECKREAD = 1020
+# The connection to the server was lost mid-request.
+_ER_CONNECTION_LOST = (2003, 2006, 2013)
 
 AUDIT_TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS state_corrections (
@@ -201,8 +218,36 @@ class MariaDBAdapter(DatabaseAdapter):
         try:
             with conn.cursor() as cur:
                 yield cur
+        except pymysql.err.OperationalError as err:
+            translated = self._translate(err)
+            if translated is None:
+                raise
+            raise translated from err
+        except pymysql.err.InterfaceError as err:
+            raise ConnectionFailed(str(err)) from err
         finally:
+            self._close(conn)
+
+    @staticmethod
+    def _close(conn: Any) -> None:
+        """Close a connection that may already be gone, without hiding the real error."""
+        with suppress(pymysql.err.Error):
             conn.close()
+
+    @staticmethod
+    def _translate(err: pymysql.err.OperationalError) -> Exception | None:
+        """The domain error for a server error that is not a fault in this code."""
+        code = err.args[0] if err.args else None
+        if code in (_ER_LOCK_WAIT_TIMEOUT, _ER_LOCK_DEADLOCK):
+            return LockTimeout("The recorder is currently holding this row. Please try again.")
+        if code == _ER_CHECKREAD:
+            return ConcurrentModification(
+                "The recorder changed this reading while it was being corrected. "
+                "Reload and try again."
+            )
+        if code in _ER_CONNECTION_LOST:
+            return ConnectionFailed(str(err))
+        return None
 
     @contextmanager
     def _transaction(self) -> Iterator[Any]:
@@ -214,17 +259,20 @@ class MariaDBAdapter(DatabaseAdapter):
                     yield cur
                     conn.commit()
                 except Exception:
-                    conn.rollback()
+                    # A dead connection takes its transaction with it (the server rolls it
+                    # back); the error that got us here is the one to report, not this one.
+                    with suppress(pymysql.err.Error):
+                        conn.rollback()
                     raise
         except pymysql.err.OperationalError as err:
-            code = err.args[0] if err.args else None
-            if code in (_ER_LOCK_WAIT_TIMEOUT, _ER_LOCK_DEADLOCK):
-                raise LockTimeout(
-                    "The recorder is currently holding this row. Please try again."
-                ) from err
-            raise
+            translated = self._translate(err)
+            if translated is None:
+                raise
+            raise translated from err
+        except pymysql.err.InterfaceError as err:
+            raise ConnectionFailed(str(err)) from err
         finally:
-            conn.close()
+            self._close(conn)
 
     def close(self) -> None:
         # Connections are per-operation; nothing is held open.
@@ -398,9 +446,9 @@ class MariaDBAdapter(DatabaseAdapter):
             # flag column: an entity with no states at all should not jump to
             # the top of a "most recently updated" sort just because NULL
             # sorts first by default.
-            return f"(latest_ts IS NULL) ASC, latest_ts {direction}"
+            return f"(latest_ts IS NULL) ASC, latest_ts {direction}, sm.entity_id ASC"
         if sort == "corrections":
-            return f"correction_count {direction}"
+            return f"correction_count {direction}, sm.entity_id ASC"
         return f"sm.entity_id {direction}"
 
     @staticmethod
@@ -428,7 +476,10 @@ class MariaDBAdapter(DatabaseAdapter):
         clauses: list[str] = []
         params: list[Any] = []
         if search:
-            clauses.append("sm.entity_id LIKE %s ESCAPE '\\\\'")
+            # Home Assistant's states_meta.entity_id is utf8mb4_bin, which makes
+            # LIKE case-sensitive; both sides are lower-cased so that typing
+            # "Energy" finds "sensor.energy_total", as on the other databases.
+            clauses.append("LOWER(sm.entity_id) LIKE LOWER(%s) ESCAPE '\\\\'")
             params.append(f"%{escape_like(search)}%")
         if sensor_type is not None:
             clauses.append(self._sensor_type_where(sensor_type))
@@ -733,7 +784,7 @@ class MariaDBAdapter(DatabaseAdapter):
             return self._readings_with(cur, entity_id, start_ts, end_ts)
 
     @staticmethod
-    def _readings_with(cur: Any, entity_id: str, start_ts: float, end_ts: float) -> list[Reading]:
+    def _reading_rows(cur: Any, entity_id: str, start_ts: float, end_ts: float) -> list[Any]:
         """Readings for a window, on a caller-supplied cursor.
 
         Taking the cursor matters: during a correction this has to run inside
@@ -753,12 +804,14 @@ class MariaDBAdapter(DatabaseAdapter):
               LEFT JOIN statistics_meta stm ON stm.statistic_id = sm.entity_id
              WHERE sm.entity_id = %s
                AND s.last_updated_ts < %s
-               AND s.state NOT IN ('unknown', 'unavailable')
              ORDER BY s.last_updated_ts DESC
              LIMIT 1
             """,
             (entity_id, start_ts),
         )
+        # Whatever state came last is what was in effect when the window opened,
+        # as in Home Assistant: after an outage there is no carried-in reading,
+        # and one older than the outage is not reached for.
         rows = list(cur.fetchall())
 
         cur.execute(
@@ -778,16 +831,57 @@ class MariaDBAdapter(DatabaseAdapter):
             (entity_id, start_ts, end_ts),
         )
         rows.extend(cur.fetchall())
+        return rows
 
+    @classmethod
+    def _readings_with(
+        cls, cur: Any, entity_id: str, start_ts: float, end_ts: float
+    ) -> list[Reading]:
+        """The readings of a window as numbers, the one carried in first."""
         readings: list[Reading] = []
-        for row in rows:
+        for row in cls._reading_rows(cur, entity_id, start_ts, end_ts):
             value = statistics_value(row)
             if value is None:
-                # Neither numeric nor one of the sentinels the query filters.
-                # The recorder ignores these too.
                 continue
             readings.append(Reading(value=value, ts=float(row["last_updated_ts"])))
         return readings
+
+    def _steps(
+        self,
+        cur: Any,
+        entity_id: str,
+        rows: list[StatisticsRow],
+        affected: list[bool],
+        width: float,
+        old_values: dict[float, str] | None,
+        total_increasing: bool,
+        opening: float | None = None,
+    ) -> list[tuple[float, float] | None] | None:
+        """For each affected row, what its readings add to the total now and before.
+
+        `old_values` maps the time of each reading being changed to the state it had.
+        None when the caller has no such record: the rows are then worked out from
+        their last reading alone. `opening` is where the first row's window starts when
+        its chain continues from an hourly anchor.
+        """
+        if old_values is None:
+            return None
+        return [
+            window_steps(
+                self._reading_rows(
+                    cur,
+                    entity_id,
+                    # The first row stands for everything since the anchor, purged or not.
+                    opening if opening is not None and index == 0 else row.start_ts,
+                    row.start_ts + width,
+                ),
+                old_values,
+                total_increasing,
+            )
+            if recalculate
+            else None
+            for index, (row, recalculate) in enumerate(zip(rows, affected, strict=True))
+        ]
 
     def fetch_statistics(
         self,
@@ -921,26 +1015,53 @@ class MariaDBAdapter(DatabaseAdapter):
         Must be called inside the correction's transaction and *after* the
         states UPDATE, so the readings it aggregates are the corrected ones.
 
-        **Two** 5-minute buckets are rebuilt, not one. Home Assistant carries
-        the last reading before a bucket into it, because that is the value
-        which was in effect when the bucket opened — so a corrected reading
-        belongs to its own bucket *and* to the one that follows. Rebuilding
-        only the first left the spike sitting in the next bucket's minimum,
-        and from there in the hour's minimum, which is how this was found.
+        Every 5-minute bucket the reading was in effect for is rebuilt, not
+        just its own. Home Assistant carries the last state before a bucket
+        into it, because that is the value in effect when the bucket opened —
+        so a corrected reading belongs to its own bucket and to every one
+        after it up to the one the next state falls in. For a sensor that
+        reports every few minutes that is two buckets; a sensor reporting
+        every half hour has seven. Rebuilding only the first left the spike
+        sitting in the next bucket's minimum, and from there in the hour's.
 
         Returns the original values of the affected rows, for the audit record,
         plus how many rows were updated.
         """
         short_start = bucket_start(state_ts, SHORT_TERM_SECONDS)
+        # A reading is in effect until the next state, so the corrected one is
+        # carried into every bucket up to and including the one that next
+        # state falls in. A sensor that reports every few minutes needs two
+        # buckets; one that reports every half hour needs seven.
+        next_ts = self._next_state_ts(cur, entity_id, state_ts)
+        last_start = (
+            bucket_start(next_ts, SHORT_TERM_SECONDS)
+            if next_ts is not None
+            else self._last_short_term_start(cur, stats_metadata_id)
+        )
         affected_starts = [short_start, short_start + SHORT_TERM_SECONDS]
+        while last_start is not None and affected_starts[-1] < last_start:
+            affected_starts.append(affected_starts[-1] + SHORT_TERM_SECONDS)
 
         originals_short: dict[str, Any] = {}
+        before_short: dict[float, MeasurementBucket] = {}
         updated = 0
 
+        # One query for every row there is, not one per bucket: after a long silence
+        # most of the buckets a reading is held into have no row at all. (From the top of
+        # the first hour: an hour's mean is made from all of its buckets.)
+        stored_short: dict[float, StatisticsRow] = {}
+        for r in self._statistics_with(
+            cur,
+            stats_metadata_id,
+            bucket_start(affected_starts[0], HOURLY_SECONDS),
+            bucket_start(affected_starts[-1], HOURLY_SECONDS) + HOURLY_SECONDS,
+            short_term=True,
+        ):
+            stored_short[bucket_start(r.start_ts, SHORT_TERM_SECONDS)] = r
+
         for index, start in enumerate(affected_starts):
-            existing = self._statistics_with(
-                cur, stats_metadata_id, start, start + SHORT_TERM_SECONDS, short_term=True
-            )
+            found = stored_short.get(start)
+            existing = [] if found is None else [found]
             if not existing:
                 # Normal rather than an error: statistics_short_term is purged
                 # after ten days while the hourly rows are kept forever, so an
@@ -950,6 +1071,12 @@ class MariaDBAdapter(DatabaseAdapter):
             readings = self._readings_with(cur, entity_id, start, start + SHORT_TERM_SECONDS)
             rebuilt = recompute_short_term(readings, start)
             row = existing[0]
+            before_short[start] = MeasurementBucket(
+                start,
+                None if row.mean is None else float(row.mean),
+                None if row.min is None else float(row.min),
+                None if row.max is None else float(row.max),
+            )
             if index == 0:
                 originals_short = {"mean": row.mean, "min": row.min, "max": row.max}
             cur.execute(
@@ -957,19 +1084,28 @@ class MariaDBAdapter(DatabaseAdapter):
                 (rebuilt.mean, rebuilt.min, rebuilt.max, row.id),
             )
             updated += cur.rowcount
+            stored_short[start] = replace(row, mean=rebuilt.mean, min=rebuilt.min, max=rebuilt.max)
 
-        # The two buckets can straddle an hour boundary, so every hour they
+        # The buckets can straddle an hour boundary, so every hour they
         # touch is summarised again.
+        # The hours are made from the rows as they now stand, the rebuilt ones included.
+        stored_short_by_hour: dict[float, list[StatisticsRow]] = {}
+        for r in stored_short.values():
+            stored_short_by_hour.setdefault(bucket_start(r.start_ts, HOURLY_SECONDS), []).append(r)
         hours = sorted({bucket_start(s, HOURLY_SECONDS) for s in affected_starts})
         originals_hourly: dict[str, Any] = {}
 
-        for index, hour_start in enumerate(hours):
-            existing_hourly = self._statistics_with(
-                cur, stats_metadata_id, hour_start, hour_start + HOURLY_SECONDS
+        stored_hourly = {
+            bucket_start(r.start_ts, HOURLY_SECONDS): r
+            for r in self._statistics_with(
+                cur, stats_metadata_id, hours[0], hours[-1] + HOURLY_SECONDS
             )
-            if not existing_hourly:
+        }
+
+        for index, hour_start in enumerate(hours):
+            hourly_row = stored_hourly.get(hour_start)
+            if hourly_row is None:
                 continue
-            hourly_row = existing_hourly[0]
             if index == 0:
                 originals_hourly = {
                     "mean": hourly_row.mean,
@@ -977,12 +1113,8 @@ class MariaDBAdapter(DatabaseAdapter):
                     "max": hourly_row.max,
                 }
 
-            siblings = self._statistics_with(
-                cur,
-                stats_metadata_id,
-                hour_start,
-                hour_start + HOURLY_SECONDS,
-                short_term=True,
+            siblings = sorted(
+                stored_short_by_hour.get(hour_start, []), key=lambda row: row.start_ts
             )
             if siblings:
                 # The stored 5-minute rows are exactly what Home Assistant
@@ -1011,7 +1143,19 @@ class MariaDBAdapter(DatabaseAdapter):
                         buckets.append(recompute_short_term(sub_readings, sub_start))
                     offset += SHORT_TERM_SECONDS
 
-            summary = summarise_hourly(buckets, hour_start)
+            if siblings and self._hour_is_partial(cur, stats_metadata_id, hour_start, buckets):
+                summary = amend_partial_hour(
+                    MeasurementBucket(
+                        hour_start,
+                        None if hourly_row.mean is None else float(hourly_row.mean),
+                        None if hourly_row.min is None else float(hourly_row.min),
+                        None if hourly_row.max is None else float(hourly_row.max),
+                    ),
+                    buckets,
+                    before_short,
+                )
+            else:
+                summary = summarise_hourly(buckets, hour_start)
             cur.execute(
                 "UPDATE statistics SET mean = %s, min = %s, max = %s WHERE id = %s",
                 (summary.mean, summary.min, summary.max, hourly_row.id),
@@ -1028,7 +1172,106 @@ class MariaDBAdapter(DatabaseAdapter):
         """The meter reading a bucket ends on, which is what it stores as state."""
         readings = self._readings_with(cur, entity_id, start_ts, end_ts)
         inside = [r for r in readings if r.ts >= start_ts]
-        return inside[-1].value if inside else None
+        if inside:
+            return inside[-1].value
+        # No reading of its own: the one held over from before is what the
+        # bucket ends on.
+        return readings[-1].value if readings else None
+
+    @staticmethod
+    def _next_state_ts(cur: Any, entity_id: str, after_ts: float) -> float | None:
+        """When the entity's next state after `after_ts` was recorded, if there is one."""
+        cur.execute(
+            """
+            SELECT MIN(s.last_updated_ts) AS ts
+              FROM states s
+              JOIN states_meta sm ON sm.metadata_id = s.metadata_id
+             WHERE sm.entity_id = %s AND s.last_updated_ts > %s
+            """,
+            (entity_id, after_ts),
+        )
+        row = cur.fetchone()
+        return None if row is None or row["ts"] is None else float(row["ts"])
+
+    @staticmethod
+    def _is_total_increasing(cur: Any, entity_id: str) -> bool:
+        """Whether a drop in this counter's readings is a meter reset, from its attributes."""
+        cur.execute(
+            """
+            SELECT a.shared_attrs
+              FROM states s
+              JOIN states_meta sm ON sm.metadata_id = s.metadata_id
+              JOIN state_attributes a ON a.attributes_id = s.attributes_id
+             WHERE sm.entity_id = %s
+             ORDER BY s.last_updated_ts DESC
+             LIMIT 1
+            """,
+            (entity_id,),
+        )
+        row = cur.fetchone()
+        return is_total_increasing(None if row is None else row["shared_attrs"])
+
+    @staticmethod
+    def _hour_is_partial(
+        cur: Any, stats_metadata_id: int, hour_start: float, buckets: list[MeasurementBucket]
+    ) -> bool:
+        """Whether the recorder's purge has taken the start of this hour's 5-minute rows.
+
+        True for the oldest hour that still has any, when its first bucket is not at
+        the top of the hour and an earlier hourly row shows the sensor has a past.
+        Its stored row was made from all twelve.
+        """
+        if not buckets or min(b.start_ts for b in buckets) <= hour_start:
+            return False
+        cur.execute(
+            "SELECT MIN(start_ts) AS ts FROM statistics_short_term WHERE metadata_id = %s",
+            (stats_metadata_id,),
+        )
+        row = cur.fetchone()
+        if row is None or row["ts"] is None or float(row["ts"]) < hour_start:
+            return False
+        # A sensor's own first hour is short too, but nothing was purged from it.
+        cur.execute(
+            "SELECT 1 AS found FROM statistics WHERE metadata_id = %s AND start_ts < %s LIMIT 1",
+            (stats_metadata_id, hour_start),
+        )
+        return cur.fetchone() is not None
+
+    @staticmethod
+    def _last_short_term_start(cur: Any, stats_metadata_id: int) -> float | None:
+        cur.execute(
+            "SELECT MAX(start_ts) AS ts FROM statistics_short_term WHERE metadata_id = %s",
+            (stats_metadata_id,),
+        )
+        row = cur.fetchone()
+        return None if row is None or row["ts"] is None else float(row["ts"])
+
+    @staticmethod
+    def _with_held_rows(
+        dirty: frozenset[float],
+        rows: list[StatisticsRow],
+        width: float,
+        held: tuple[tuple[float, float | None], ...],
+    ) -> frozenset[float]:
+        """`dirty` plus every row a corrected reading is held into.
+
+        A reading is in effect until the next state, so every row from the
+        corrected one up to the one that next state falls in carries it, and
+        the first row after it is the one whose increase is measured from it.
+        `held` pairs each correction's time with when the next state was
+        recorded; None when nothing followed, which holds the reading through
+        every later row.
+        """
+        marked = set(dirty)
+        for corrected, until in held:
+            first = bucket_start(corrected, width)
+            last = None if until is None else bucket_start(until, width)
+            marked.update(
+                row.start_ts
+                for row in rows
+                if row.start_ts >= first and (last is None or row.start_ts <= last)
+            )
+        return frozenset(marked)
 
     @staticmethod
     def _write_totals(cur: Any, table: str, updates: list[tuple[Any, ...]]) -> None:
@@ -1076,6 +1319,8 @@ class MariaDBAdapter(DatabaseAdapter):
         total_increasing: bool,
         dirty: frozenset[float] = frozenset(),
         stored_anchor: float | None = None,
+        held: tuple[tuple[float, float | None], ...] = (),
+        old_values: dict[float, str] | None = None,
     ) -> tuple[dict[str, Any], int]:
         """Correct one statistics table's running totals from `from_ts` on.
 
@@ -1096,12 +1341,15 @@ class MariaDBAdapter(DatabaseAdapter):
         # which nobody disputes. With no earlier 5-minute row (purged), the
         # hour before the first one holds it.
         previous = self._statistics_before(cur, stats_metadata_id, from_ts, short_term=short_term)
+        # Readings made after an hourly anchor, in 5-minute buckets that were purged, still
+        # belong to the first row that survives: its total carries them.
+        opening: float | None = None
         if previous is None and short_term:
-            previous = self._statistics_before(
-                cur, stats_metadata_id, bucket_start(rows[0].start_ts, HOURLY_SECONDS)
-            )
+            opening = bucket_start(rows[0].start_ts, HOURLY_SECONDS)
+            previous = self._statistics_before(cur, stats_metadata_id, opening)
         originals = {"state": rows[0].state, "sum": rows[0].sum}
         dirty = dirty or frozenset({from_ts})
+        dirty = self._with_held_rows(dirty, rows, width, held)
 
         affected = affected_by(
             [row.start_ts for row in rows], dirty, previous.start_ts if previous else None
@@ -1127,6 +1375,9 @@ class MariaDBAdapter(DatabaseAdapter):
             anchor,
             previous.sum if previous else None,
             total_increasing,
+            steps=self._steps(
+                cur, entity_id, rows, affected, width, old_values, total_increasing, opening
+            ),
         )
 
         updates = [
@@ -1144,9 +1395,13 @@ class MariaDBAdapter(DatabaseAdapter):
         until_ts: float,
         dirty_hours: frozenset[float],
         total_increasing: bool,
+        held: tuple[tuple[float, float | None], ...] = (),
+        old_values: dict[float, str] | None = None,
+        stored_anchor: float | None = None,
     ) -> list[tuple[Any, Any, int]]:
         """(state, sum, id) for the hourly rows from `from_ts` to `until_ts`."""
         rows = self._statistics_with(cur, stats_metadata_id, from_ts, until_ts)
+        dirty_hours = self._with_held_rows(dirty_hours, rows, HOURLY_SECONDS, held)
         short_term = self._statistics_with(
             cur, stats_metadata_id, from_ts, until_ts, short_term=True
         )
@@ -1174,9 +1429,28 @@ class MariaDBAdapter(DatabaseAdapter):
             [CounterBucket(row.start_ts, row.state, row.sum) for row in rows],
             states,
             affected,
-            CounterBucket(previous.start_ts, previous.state, previous.sum) if previous else None,
+            CounterBucket(
+                previous.start_ts,
+                previous.state,
+                previous.sum if stored_anchor is None else stored_anchor,
+            )
+            if previous
+            else None,
+            previous.sum if previous else None,
             total_increasing=total_increasing,
             copied=last_of_hour,
+            steps=self._steps(
+                cur,
+                entity_id,
+                rows,
+                [
+                    a and row.start_ts not in last_of_hour
+                    for row, a in zip(rows, affected, strict=True)
+                ],
+                HOURLY_SECONDS,
+                old_values,
+                total_increasing,
+            ),
         )
         return [(b.state, b.sum, row.id) for b, row in zip(rebuilt, rows, strict=True)]
 
@@ -1186,8 +1460,9 @@ class MariaDBAdapter(DatabaseAdapter):
         entity_id: str,
         stats_metadata_id: int,
         state_ts: float,
-        total_increasing: bool = True,
+        total_increasing: bool | None = None,
         also: frozenset[float] = frozenset(),
+        old_values: dict[float, str] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], int, float | None]:
         """Correct a counter's statistics and every running total after it.
 
@@ -1204,10 +1479,18 @@ class MariaDBAdapter(DatabaseAdapter):
         live recorder. Only when the 5-minute rows have been purged does the
         hourly chain have to be rebuilt from its own readings.
         """
+        if total_increasing is None:
+            total_increasing = self._is_total_increasing(cur, entity_id)
         short_start = bucket_start(state_ts, SHORT_TERM_SECONDS)
         hour_start = bucket_start(state_ts, HOURLY_SECONDS)
         dirty = also | {short_start}
         dirty_hours = frozenset(bucket_start(ts, HOURLY_SECONDS) for ts in dirty)
+        # Where each corrected reading stops being the one in effect.
+        held = tuple(
+            (when, self._next_state_ts(cur, entity_id, after))
+            for when, after in [(short_start, state_ts)]
+            + [(start, start + SHORT_TERM_SECONDS - 0.001) for start in sorted(also)]
+        )
 
         # Read before anything is rewritten: these go in the audit record.
         hourly = self._statistics_with(cur, stats_metadata_id, hour_start, 2_000_000_000)
@@ -1215,6 +1498,7 @@ class MariaDBAdapter(DatabaseAdapter):
         # A correction older than the 5-minute history: the hourly totals up
         # to where that history starts come first, for it to continue from.
         stored_anchor: float | None = None
+        hourly_from = hour_start
         if self._statistics_before(cur, stats_metadata_id, short_start, short_term=True) is None:
             first = self._statistics_with(
                 cur, stats_metadata_id, short_start, 2_000_000_000, short_term=True
@@ -1223,6 +1507,8 @@ class MariaDBAdapter(DatabaseAdapter):
                 boundary = bucket_start(first[0].start_ts, HOURLY_SECONDS)
                 before = [r for r in hourly if r.start_ts < boundary]
                 stored_anchor = before[-1].sum if before else None
+                # Those hours are done; the rest continue from them.
+                hourly_from = boundary
                 self._write_totals(
                     cur,
                     "statistics",
@@ -1234,6 +1520,8 @@ class MariaDBAdapter(DatabaseAdapter):
                         boundary,
                         dirty_hours,
                         total_increasing,
+                        held,
+                        old_values,
                     ),
                 )
 
@@ -1247,6 +1535,8 @@ class MariaDBAdapter(DatabaseAdapter):
             total_increasing,
             dirty,
             stored_anchor,
+            held,
+            old_values,
         )
 
         if not hourly:
@@ -1262,10 +1552,13 @@ class MariaDBAdapter(DatabaseAdapter):
             cur,
             entity_id,
             stats_metadata_id,
-            hour_start,
+            hourly_from,
             2_000_000_000,
             dirty_hours,
             total_increasing,
+            held,
+            old_values,
+            stored_anchor,
         )
 
         self._write_totals(cur, "statistics", updates)
@@ -1464,8 +1757,8 @@ class MariaDBAdapter(DatabaseAdapter):
             INSERT INTO state_corrections
               (entity_id, sensor_type, state_id, state_ts, state_dt,
                orig_state_value, corrected_value, quality, note,
-               created_by, stats_corrected)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0)
+               created_by, created_at, stats_corrected)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, UTC_TIMESTAMP(), 0)
             """,
             (
                 entity_id,
@@ -1501,7 +1794,9 @@ class MariaDBAdapter(DatabaseAdapter):
                     originals_hourly,
                     cascade_rows,
                     cascade_delta,
-                ) = self._recompute_counter_statistics(cur, entity_id, stats_metadata.id, ts)
+                ) = self._recompute_counter_statistics(
+                    cur, entity_id, stats_metadata.id, ts, old_values={ts: row["state"]}
+                )
             else:
                 originals_short, originals_hourly, _ = self._recompute_measurement_statistics(
                     cur, entity_id, stats_metadata.id, ts
@@ -1555,6 +1850,7 @@ class MariaDBAdapter(DatabaseAdapter):
         # needed while a row lock is held.
         sensor_type = self.get_entity(entity_id).sensor_type
         stats_metadata = self.get_statistics_metadata(entity_id) if recompute_statistics else None
+        sensor_type = effective_sensor_type(sensor_type, stats_metadata)
 
         with self._transaction() as cur:
             correction_id = self._apply_one_correction(
@@ -1610,13 +1906,15 @@ class MariaDBAdapter(DatabaseAdapter):
 
     def restore_correction(self, correction_id: int, restored_by: str) -> Correction:
         with self._transaction() as cur:
-            counters: dict[str, tuple[int, list[float]]] = {}
+            counters: dict[str, tuple[int, dict[float, str]]] = {}
             self._restore_row(cur, correction_id, restored_by, counters)
             self._rebuild_restored_counters(cur, counters)
         return self.get_correction(correction_id)
 
     def restore_corrections(self, correction_ids: list[int], restored_by: str) -> BulkRestoreResult:
-        counters: dict[str, tuple[int, list[float]]] = {}
+        counters: dict[str, tuple[int, dict[float, str]]] = {}
+        # Each entity's statistics metadata, looked up once however many rows it has.
+        known: dict[str, StatisticsMetadata | None] = {}
         entities: set[str] = set()
         skipped: list[str] = []
         restored = 0
@@ -1625,7 +1923,9 @@ class MariaDBAdapter(DatabaseAdapter):
             # it found them, so they are unwound in the reverse order.
             for correction_id in sorted(set(correction_ids), reverse=True):
                 try:
-                    entities.add(self._restore_row(cur, correction_id, restored_by, counters))
+                    entities.add(
+                        self._restore_row(cur, correction_id, restored_by, counters, known)
+                    )
                     restored += 1
                 except (NotFound, ConcurrentModification) as exc:
                     # Raised before anything is written for this one.
@@ -1634,7 +1934,7 @@ class MariaDBAdapter(DatabaseAdapter):
         return BulkRestoreResult(restored, sorted(entities), skipped)
 
     def _rebuild_restored_counters(
-        self, cur: Any, counters: dict[str, tuple[int, list[float]]]
+        self, cur: Any, counters: dict[str, tuple[int, dict[float, str]]]
     ) -> None:
         """One cascade per counter, from its earliest restored reading."""
         for entity_id, (metadata_id, times) in counters.items():
@@ -1644,6 +1944,7 @@ class MariaDBAdapter(DatabaseAdapter):
                 metadata_id,
                 min(times),
                 also=frozenset(bucket_start(ts, SHORT_TERM_SECONDS) for ts in times),
+                old_values=times,
             )
 
     def _restore_row(
@@ -1651,7 +1952,8 @@ class MariaDBAdapter(DatabaseAdapter):
         cur: Any,
         correction_id: int,
         restored_by: str,
-        counters: dict[str, tuple[int, list[float]]],
+        counters: dict[str, tuple[int, dict[float, str]]],
+        known: dict[str, StatisticsMetadata | None] | None = None,
     ) -> str:
         """Restore one correction; returns its entity. Counter totals are left
         for the caller to rebuild."""
@@ -1698,14 +2000,22 @@ class MariaDBAdapter(DatabaseAdapter):
         )
 
         if correction["stats_corrected"]:
-            metadata = self.get_statistics_metadata(correction["entity_id"])
+            entity = correction["entity_id"]
+            if known is None:
+                metadata = self.get_statistics_metadata(entity)
+            else:
+                if entity not in known:
+                    known[entity] = self.get_statistics_metadata(entity)
+                metadata = known[entity]
             if metadata is not None and metadata.has_sum:
                 # A counter cannot be restored from stored values: the
                 # correction rewrote every later running total. The chain
                 # is rebuilt instead, once all the states it is computed
                 # from are back (_rebuild_restored_counters).
-                _, times = counters.setdefault(correction["entity_id"], (metadata.id, []))
-                times.append(float(correction["state_ts"]))
+                _, times = counters.setdefault(correction["entity_id"], (metadata.id, {}))
+                # Newest first: the first value kept for a row is the one the stored
+                # totals were built from.
+                times.setdefault(float(correction["state_ts"]), correction["corrected_value"])
             elif metadata is not None:
                 self._restore_measurement(cur, correction, metadata.id)
 
@@ -1935,12 +2245,20 @@ class MariaDBAdapter(DatabaseAdapter):
 
         short_term = before(SHORT_TERM_SECONDS, True)
         hourly = before(HOURLY_SECONDS, False)
+        old_values: dict[float, str] = {}
+        for correction_id, ts in corrections:
+            cur.execute(
+                "SELECT orig_state_value FROM state_corrections WHERE id = %s",
+                (correction_id,),
+            )
+            old_values[ts] = cur.fetchone()["orig_state_value"]
         _, _, cascade_rows, delta = self._recompute_counter_statistics(
             cur,
             entity_id,
             stats_metadata_id,
             first_ts,
             also=frozenset(bucket_start(ts, SHORT_TERM_SECONDS) for _, ts in corrections),
+            old_values=old_values,
         )
 
         audit: list[tuple[Any, ...]] = []
@@ -1979,8 +2297,23 @@ class MariaDBAdapter(DatabaseAdapter):
     ) -> BulkCorrectionResult:
         sensor_type = self.get_entity(entity_id).sensor_type
         stats_metadata = self.get_statistics_metadata(entity_id)
+        sensor_type = effective_sensor_type(sensor_type, stats_metadata)
 
         with self._transaction() as cur:
+            # One bulk correction per entity at a time. Without this, two requests
+            # for the same range both read the rows as uncorrected, and the second
+            # then writes a second audit row for each once the first has committed.
+            # The lock lasts until this connection closes, and is taken before the
+            # transaction's first read so that the rows are read after it.
+            cur.execute(
+                "SELECT GET_LOCK(%s, %s) AS locked",
+                (
+                    "hr_bulk_" + hashlib.md5(entity_id.encode(), usedforsecurity=False).hexdigest(),
+                    self._config.lock_wait_timeout,
+                ),
+            )
+            if cur.fetchone()["locked"] != 1:
+                raise LockTimeout("Another bulk correction of this sensor is running. Try again.")
             rows = self._bulk_target_rows(cur, entity_id, start_ts, end_ts)
             targets = [r for r in rows if not r["already_corrected"]]
 
@@ -2030,7 +2363,10 @@ class MariaDBAdapter(DatabaseAdapter):
                         sensor_type=sensor_type,
                         stats_metadata=stats_metadata,
                         state_id=row["state_id"],
-                        expected_original=None,
+                        # What was read above: a reading changed since (a single correction
+                        # that committed while this waited for the row) is refused, not
+                        # corrected a second time.
+                        expected_original=row["state"],
                         new_value=row_value,
                         quality=quality,
                         note=note,

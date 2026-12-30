@@ -22,6 +22,7 @@ this necessarily makes a network call.
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -64,14 +65,14 @@ def _query_service(service: str) -> dict[str, Any] | None:
         # apply here. Same reasoning as hr_mariadb.py's own B608 annotations.
         with urllib.request.urlopen(request, timeout=_REQUEST_TIMEOUT) as response:  # nosec B310
             body = json.loads(response.read())
-    except (urllib.error.URLError, TimeoutError, ValueError) as err:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as err:
         # Includes HTTPError (urllib.error.URLError's subclass) for the
         # ordinary "nothing currently provides this service" case, which
         # Supervisor reports as a 400 with {"result": "error", ...}.
         _LOGGER.debug("No '%s' service discovered: %s", service, err)
         return None
 
-    data = body.get("data")
+    data = body.get("data") if isinstance(body, dict) else None
     return data if isinstance(data, dict) else None
 
 

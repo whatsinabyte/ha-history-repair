@@ -199,3 +199,16 @@ class TestRunScriptParity:
 
     def test_binds_the_ingress_port(self, run_sh: str, config: dict[str, Any]) -> None:
         assert f"HR_PORT={config['ingress_port']}" in run_sh
+
+
+class TestAppArmorProfile:
+    def _profile(self) -> str:
+        with open(os.path.join(_REPO, "apparmor.txt"), encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_the_network_is_allowed_so_enforcing_the_profile_would_not_cut_the_app_off(
+        self,
+    ) -> None:
+        rules = {line.strip() for line in self._profile().splitlines()}
+        assert "network inet stream," in rules
+        assert "network inet6 stream," in rules

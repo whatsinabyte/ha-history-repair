@@ -23,10 +23,27 @@ const HC = {
       const error = new Error(message);
       error.kind = payload && payload.kind;
       error.status = response.status;
+      error.retryAfter = Number(response.headers.get('Retry-After')) || 0;
       error.payload = payload;
       throw error;
     }
     return payload;
+  },
+
+  /* Runs `attempt` again after the server's Retry-After while it answers that it is
+     still scanning, so a page that opened during the first scan fills in by itself.
+     Returns the result, or rethrows any other error. `stillWanted` lets a caller that
+     has moved on stop the waiting. */
+  async whileScanning(attempt, stillWanted = () => true) {
+    for (;;) {
+      try {
+        return await attempt();
+      } catch (err) {
+        if (err.kind !== 'scanning' || !stillWanted()) throw err;
+        await new Promise((resolve) => setTimeout(resolve, (err.retryAfter || 30) * 1000));
+        if (!stillWanted()) throw err;
+      }
+    }
   },
 
   get(path) {

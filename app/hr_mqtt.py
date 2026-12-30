@@ -20,6 +20,7 @@ import json
 import logging
 import threading
 from collections.abc import Callable
+from typing import Any
 
 import paho.mqtt.client as mqtt
 
@@ -105,15 +106,13 @@ class MqttPublisher:
         self._sw_version = sw_version
         self._keepalive = keepalive
         self._node_id = node_id
+        self._last_state: str | None = None
+        self._connected_once = False
+        # paho calls _on_connect on its own thread while the poll loop publishes.
+        self._state_lock = threading.Lock()
 
-    def connect(self) -> None:
-        self._client.will_set(_availability_topic(self._node_id), "offline", retain=True)
-        if self._discovered.user:
-            self._client.username_pw_set(self._discovered.user, self._discovered.password)
-        if self._discovered.ssl:
-            self._client.tls_set()
-        self._client.connect(self._discovered.host, self._discovered.port, self._keepalive)
-        self._client.loop_start()
+    def _publish_birth(self) -> None:
+        """The discovery config and 'online', which the broker must hold while we are here."""
         self._client.publish(
             _discovery_topic(self._node_id),
             json.dumps(_discovery_payload(self._sw_version, self._node_id)),
@@ -121,10 +120,35 @@ class MqttPublisher:
         )
         self._client.publish(_availability_topic(self._node_id), "online", retain=True)
 
+    def _on_connect(
+        self, _client: Any, _userdata: Any, _flags: Any, _reason_code: Any, *_args: Any
+    ) -> None:
+        """Runs after every connection, so a reconnect after a broker restart or a
+        dropped network republishes what the will message ("offline") replaced and
+        what a broker without persistence forgot."""
+        if not self._connected_once:
+            self._connected_once = True
+            return
+        with self._state_lock:
+            self._publish_birth()
+            if self._last_state is not None:
+                self._client.publish(_state_topic(self._node_id), self._last_state, retain=True)
+
+    def connect(self) -> None:
+        self._client.on_connect = self._on_connect
+        self._client.will_set(_availability_topic(self._node_id), "offline", retain=True)
+        if self._discovered.user:
+            self._client.username_pw_set(self._discovered.user, self._discovered.password)
+        if self._discovered.ssl:
+            self._client.tls_set()
+        self._client.connect(self._discovered.host, self._discovered.port, self._keepalive)
+        self._client.loop_start()
+        self._publish_birth()
+
     def publish_needs_review(self, needs_review: bool) -> None:
-        self._client.publish(
-            _state_topic(self._node_id), "ON" if needs_review else "OFF", retain=True
-        )
+        with self._state_lock:
+            self._last_state = "ON" if needs_review else "OFF"
+            self._client.publish(_state_topic(self._node_id), self._last_state, retain=True)
 
     def disconnect(self) -> None:
         self._client.publish(_availability_topic(self._node_id), "offline", retain=True)
@@ -143,19 +167,25 @@ def run_publisher_loop(
     """Connect, publish, and keep republishing until `stop_event` is set.
 
     Intended as the target of a daemon thread, started once at add-on
-    startup when a broker was discovered. Any failure to connect at all
-    (wrong credentials, broker unreachable) is logged and this simply
-    returns — the caller does not need its own try/except, and the rest of
-    the add-on is unaffected either way.
+    startup when a broker was discovered. A failure to connect (wrong
+    credentials, broker not up yet) is logged and tried again every poll
+    interval until `stop_event` is set — the caller does not need its own
+    try/except, and the rest of the add-on is unaffected either way.
     """
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-    try:
-        client.connect_timeout = _CONNECT_TIMEOUT
-        publisher = MqttPublisher(client, discovered, sw_version, node_id=node_id)
-        publisher.connect()
-    except (OSError, ValueError) as err:
-        _LOGGER.info("Could not connect to the discovered MQTT broker: %s", err)
-        return
+    # The broker may start after this add-on does, so a failed connection is tried again
+    # every poll interval rather than given up on until the next restart.
+    while True:
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        try:
+            client.connect_timeout = _CONNECT_TIMEOUT
+            publisher = MqttPublisher(client, discovered, sw_version, node_id=node_id)
+            publisher.connect()
+            break
+        except (OSError, ValueError) as err:
+            _LOGGER.info("Could not connect to the discovered MQTT broker: %s", err)
+            client.loop_stop()
+            if stop_event.wait(poll_interval):
+                return
 
     _LOGGER.info(
         "Publishing the 'needs review' entity to MQTT at %s:%d",

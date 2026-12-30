@@ -116,9 +116,14 @@ class HomeAssistantClient:
 
         try:
             self._authenticate(connection)
-        except Exception:
+        except HomeAssistantApiError:
             connection.close()
             raise
+        except Exception as err:  # a timeout or a reply that is not JSON, during the handshake
+            connection.close()
+            raise HomeAssistantApiError(
+                f"Home Assistant did not complete the handshake: {err}"
+            ) from err
         return connection
 
     def _authenticate(self, connection: Any) -> None:

@@ -8,6 +8,13 @@ profile history_repair flags=(attach_disconnected,mediate_deleted,complain) {
   capability setuid,
   capability setgid,
 
+  # The web server, the database drivers (MariaDB, PostgreSQL), Home Assistant's
+  # WebSocket and the MQTT broker are all reached over the network.
+  network inet stream,
+  network inet6 stream,
+  network inet dgram,
+  network inet6 dgram,
+
   # Signal handling — allow clean shutdown from Supervisor
   signal (send,receive) set=(kill,term,int,hup,cont),
 

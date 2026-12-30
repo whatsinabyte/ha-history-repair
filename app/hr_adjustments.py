@@ -8,11 +8,11 @@ before Home Assistant is asked for anything.
 
 from __future__ import annotations
 
-import json
 import os
 import threading
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 
+from hr_jsonlog import read_entries, write_entries
 from hr_models import StatisticsRow
 
 LOG_FILENAME = "total_adjustments.json"
@@ -65,17 +65,10 @@ class AdjustmentLog:
         self._lock = threading.Lock()
 
     def entries(self) -> list[Adjustment]:
-        try:
-            with open(self._path, encoding="utf-8") as handle:
-                return [Adjustment(**entry) for entry in json.load(handle)]
-        except FileNotFoundError:
-            return []
+        return read_entries(self._path, lambda e: Adjustment(**e))
 
     def _write(self, entries: list[Adjustment]) -> None:
-        tmp = f"{self._path}.tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump([asdict(e) for e in entries], handle, indent=2)
-        os.replace(tmp, self._path)
+        write_entries(self._path, entries)
 
     def add(self, adjustment: Adjustment) -> Adjustment:
         with self._lock:
