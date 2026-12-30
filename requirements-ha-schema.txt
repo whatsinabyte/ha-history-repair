@@ -8,6 +8,6 @@
 #
 # Pinned, so the schema the database tests run against changes only when Dependabot
 # proposes a newer Home Assistant and the tests have passed against it.
-homeassistant==2026.2.3
+homeassistant==2026.12.3
 PyMySQL>=1.2.4
-psycopg[binary]>=3.3.10
+psycopg[binary]>=3.3.11
