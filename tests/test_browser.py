@@ -469,6 +469,21 @@ class TestEntityBrowser:
         top = bar.evaluate("el => el.getBoundingClientRect().top")
         assert -1 <= top <= 4, f"the bar scrolled out of view (top {top}px)"
 
+    @pytest.mark.parametrize("scheme", ["light", "dark"])
+    def test_the_bar_hides_what_scrolls_under_it(self, page: Any, scheme: str) -> None:
+        # A see-through bar lets the sensor's own text run through its title.
+        page.emulate_media(color_scheme=scheme)
+        _goto(page, "/")
+        page.click(f"a[href*='{ENTITY}']")
+        expect(page.locator("tr.detail .detail-bar")).to_be_visible()
+        alpha = page.locator("tr.detail .detail-bar").evaluate(
+            "el => { const c = getComputedStyle(el).backgroundColor;"
+            " const m = c.match(/[\\d.]+/g).map(Number);"
+            " return c.startsWith('color(') ? (m.length > 4 ? m[m.length - 1] : 1)"
+            " : (m.length > 3 ? m[3] : 1); }"
+        )
+        assert alpha == 1, f"the bar's background is not opaque: alpha {alpha}"
+
     def test_the_close_button_is_on_the_right_and_large_enough_on_a_phone(self, page: Any) -> None:
         page.set_viewport_size({"width": 375, "height": 812})
         _goto(page, "/")
