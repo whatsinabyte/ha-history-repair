@@ -9,20 +9,27 @@ string still lives inside a concrete adapter; nothing here assumes a dialect.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 from hr_db import InvalidRange
-from hr_statistics import convert_unit
+from hr_models import SensorType, StatisticsMetadata
+from hr_statistics import convert_unit, reading_increase
 
 
 def to_float(value: Any) -> float | None:
-    """Parse a states.state string, which may be 'unknown', 'unavailable', ''."""
+    """Parse a states.state string, which may be 'unknown', 'unavailable', ''.
+
+    'nan' and 'inf' parse as floats but are not readings: Home Assistant skips
+    them, and one would turn a bucket's mean into NaN or infinity.
+    """
     if value is None:
         return None
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    return number if math.isfinite(number) else None
 
 
 def source_of(shared_attrs: str | None) -> str | None:
@@ -34,6 +41,20 @@ def source_of(shared_attrs: str | None) -> str | None:
     value = attrs.get("source") if isinstance(attrs, dict) else None
     # Other integrations use "source" for free text; only an entity id counts.
     return value if isinstance(value, str) and value.startswith("sensor.") else None
+
+
+def is_total_increasing(shared_attrs: str | None) -> bool:
+    """Whether Home Assistant treats a drop in this sensor's readings as a meter reset.
+
+    Only for `state_class: total_increasing`. A sensor of class `total` (a net balance,
+    say) can fall for real, and only a change of `last_reset` marks a reset. When the
+    attributes do not say, a counter is taken to be total_increasing, as it always was.
+    """
+    try:
+        attrs = json.loads(shared_attrs) if shared_attrs else None
+    except (TypeError, ValueError):
+        return True
+    return not (isinstance(attrs, dict) and attrs.get("state_class") == "total")
 
 
 def unit_of(shared_attrs: str | None) -> str | None:
@@ -55,6 +76,45 @@ def statistics_value(row: Any) -> float | None:
         return convert_unit(value, unit_of(row["shared_attrs"]), row["statistics_unit"])
     except ValueError as exc:
         raise InvalidRange(f"Nothing was changed: {exc}.") from exc
+
+
+def effective_sensor_type(
+    sensor_type: SensorType, stats_metadata: StatisticsMetadata | None
+) -> SensorType:
+    """The type whose statistics path a correction must take.
+
+    The statistics metadata says what the stored rows are: with a sum they are a running
+    total, whatever the entity was classified as. Taking the measurement path on those
+    would write means into a counter's rows and skip the cascade.
+    """
+    if stats_metadata is not None and stats_metadata.has_sum:
+        return SensorType.COUNTER
+    return sensor_type
+
+
+def window_steps(
+    rows: list[Any], old_values: dict[float, str], total_increasing: bool
+) -> tuple[float, float]:
+    """(increase now, increase before the correction) over a window's reading rows.
+
+    `rows` are reading rows, the one carried in first; `old_values` maps the time of each
+    reading being changed to the state it had before.
+    """
+    now: list[float] = []
+    before: list[float] = []
+    for row in rows:
+        value = statistics_value(row)
+        if value is not None:
+            now.append(value)
+        old = old_values.get(float(row["last_updated_ts"]))
+        if old is None:
+            if value is not None:
+                before.append(value)
+            continue
+        changed = statistics_value({**dict(row), "state": old})
+        if changed is not None:
+            before.append(changed)
+    return reading_increase(now, total_increasing), reading_increase(before, total_increasing)
 
 
 def escape_like(term: str) -> str:

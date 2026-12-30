@@ -25,6 +25,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import os
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -35,10 +36,12 @@ import pytest
 
 import hr_corrections
 from hr_config import DatabaseConfig
-from hr_db import ConcurrentModification, InvalidRange, LockTimeout, NotFound
+from hr_db import ConcurrentModification, ConnectionFailed, InvalidRange, LockTimeout, NotFound
 from hr_models import Quality, SensorType
+from sparse_scenarios import SCENARIOS, Rig
 
 psycopg = pytest.importorskip("psycopg")
+from psycopg import errors as pg_errors
 from psycopg.rows import dict_row
 
 from hr_postgres import PostgresAdapter
@@ -453,6 +456,33 @@ class TestEntityBrowser:
         # and the search box appears broken for anything typed in caps.
         assert [e.entity_id for e in db.list_entities(search="ENERGY")] == [ENERGY]
 
+    @pytest.mark.parametrize(
+        ("sort", "sort_dir"),
+        [
+            ("corrections", "asc"),
+            ("corrections", "desc"),
+            ("last_updated", "asc"),
+            ("last_updated", "desc"),
+        ],
+    )
+    def test_equal_sort_keys_are_ordered_by_entity_id_so_paging_is_stable(
+        self, db: PostgresAdapter, sort: str, sort_dir: str
+    ) -> None:
+        whole = db.list_entities(sort=sort, sort_dir=sort_dir, limit=100)
+        paged: list[str] = []
+        for offset in range(0, len(whole), 2):
+            page = db.list_entities(sort=sort, sort_dir=sort_dir, limit=2, offset=offset)
+            paged.extend(e.entity_id for e in page)
+        assert paged == [e.entity_id for e in whole]
+        key = (
+            (lambda e: e.correction_count)
+            if sort == "corrections"
+            else (lambda e: e.last_updated_ts)
+        )
+        for before, after in itertools.pairwise(whole):
+            if key(before) == key(after):
+                assert before.entity_id < after.entity_id
+
     def test_search_wildcards_are_escaped(self, db: PostgresAdapter) -> None:
         # '%' must match a literal per cent sign, not act as a wildcard.
         assert db.list_entities(search="%") == []
@@ -569,6 +599,22 @@ class TestNewestReadings:
 
         assert cut.truncated is True
         assert [p.state_id for p in cut.points] == [p.state_id for p in every.points[-10:]]
+
+
+class TestServerErrors:
+    @pytest.mark.parametrize("kind", ["read", "write"])
+    def test_a_dropped_connection_is_a_connection_failure(
+        self, db: PostgresAdapter, kind: str
+    ) -> None:
+        manager = db._cursor if kind == "read" else db._transaction
+        with pytest.raises(ConnectionFailed), manager():
+            raise psycopg.OperationalError("server closed the connection unexpectedly")
+
+    @pytest.mark.parametrize("kind", ["read", "write"])
+    def test_a_lock_error_is_a_lock_timeout(self, db: PostgresAdapter, kind: str) -> None:
+        manager = db._cursor if kind == "read" else db._transaction
+        with pytest.raises(LockTimeout), manager():
+            raise pg_errors.LockNotAvailable("could not obtain lock")
 
 
 class TestApplyCorrection:
@@ -1326,7 +1372,10 @@ class TestCounterCascade:
             hourly_rows = db.fetch_statistics(stats_metadata_id, hour1, hour1 + HOURLY_SECONDS)
             assert len(hourly_rows) == 1
             assert hourly_rows[0].state is not None
-            assert float(hourly_rows[0].sum) == pytest.approx(0.0)
+            # With no 5-minute rows left and nothing before this hour, the hour is the zero
+            # point and its total is what its readings add, as Home Assistant compiles it:
+            # 150, then 110 (read as a reset: +110), then 120 (+10).
+            assert float(hourly_rows[0].sum) == pytest.approx(120.0)
         finally:
             conn.execute(
                 "DELETE FROM statistics WHERE metadata_id IN "
@@ -1349,10 +1398,71 @@ class TestCounterCascade:
             conn.close()
 
 
+class TestSchemaOfTheLoginRole:
+    def test_a_schema_named_like_the_login_does_not_hide_the_recorders_columns(
+        self, config: DatabaseConfig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # With an empty schema first on the search path, current_schema() is that schema
+        # while the recorder's tables are found in public: counters were read as unknown.
+        schema = f"hr_empty_{_RUN_TAG}"
+        conn = _raw_connection(config)
+        try:
+            conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')  # nosec B608
+            adapter = PostgresAdapter(config)
+            real = adapter._connect
+
+            def connect() -> Any:
+                connection = real()
+                connection.execute(f'SET search_path TO "{schema}", public')  # nosec B608
+                connection.commit()
+                return connection
+
+            monkeypatch.setattr(adapter, "_connect", connect)
+            assert "has_sum" in adapter._statistics_meta_columns()
+            assert "sum" in adapter._statistics_columns("statistics")
+        finally:
+            conn.execute(f'DROP SCHEMA IF EXISTS "{schema}"')  # nosec B608
+            conn.close()
+
+
 class TestBulkCorrectionIntegration:
     def _range(self, db: PostgresAdapter, entity_id: str) -> tuple[float, float]:
         points = db.fetch_states(entity_id, 0, 2_000_000_000, limit=5000).points
         return points[100].ts, points[110].ts
+
+    @pytest.mark.parametrize("nearest", ["nan", "inf", "-inf"])
+    def test_interpolation_refuses_an_anchor_that_is_not_a_finite_number(
+        self, db: PostgresAdapter, config: Any, nearest: str
+    ) -> None:
+        # The nearest reading after the range is not a usable number. Interpolating
+        # from it wrote 'nan' or 'inf' into the history, so there is no anchor at all.
+        entity_id = "sensor.bulk_it_bad_anchor"
+        base = 1_780_002_600.0
+        readings = [
+            (base, "10.0"),
+            (base + 300, "-999.0"),
+            (base + 600, "-999.0"),
+            (base + 900, nearest),
+            (base + 1200, "30.0"),
+        ]
+        _create_bulk_test_entity(config, entity_id, readings)
+        try:
+            with pytest.raises(InvalidRange, match="Cannot interpolate"):
+                db.apply_bulk_correction(
+                    entity_id=entity_id,
+                    start_ts=base + 300,
+                    end_ts=base + 900,
+                    strategy="interpolate",
+                    value=None,
+                    quality=Quality.FROZEN,
+                    note=None,
+                    created_by="pytest",
+                )
+            assert not db.bulk_correction_preview(entity_id, base + 300, base + 900).can_interpolate
+            values = [p.value for p in db.fetch_states(entity_id, base + 300, base + 900).points]
+            assert values == ["-999.0", "-999.0"]
+        finally:
+            _delete_bulk_test_entity(config, entity_id)
 
     def test_constant_strategy_writes_every_row_through_real_sql(self, db: PostgresAdapter) -> None:
         start, end = self._range(db, TEMPERATURE)
@@ -1370,6 +1480,61 @@ class TestBulkCorrectionIntegration:
         assert result.skipped == 0
         values = {p.value for p in db.fetch_states(TEMPERATURE, start, end).points}
         assert values == {"20.0"}
+
+    def test_a_reading_changed_while_the_bulk_waited_is_refused_not_corrected_twice(
+        self, db: PostgresAdapter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Another correction committed between reading the rows and locking them.
+        start, end = self._range(db, TEMPERATURE)
+        real = db._bulk_target_rows
+
+        def stale(cur: Any, entity_id: str, start_ts: float, end_ts: float) -> list[dict[str, Any]]:
+            rows = real(cur, entity_id, start_ts, end_ts)
+            rows[1]["state"] = "not what it holds now"
+            return rows
+
+        monkeypatch.setattr(db, "_bulk_target_rows", stale)
+        before = [p.value for p in db.fetch_states(TEMPERATURE, start, end).points]
+        with pytest.raises(ConcurrentModification):
+            db.apply_bulk_correction(
+                entity_id=TEMPERATURE,
+                start_ts=start,
+                end_ts=end,
+                strategy="constant",
+                value="20.0",
+                quality=Quality.FROZEN,
+                note=None,
+                created_by="pytest",
+            )
+        after = [p.value for p in db.fetch_states(TEMPERATURE, start, end).points]
+        assert after == before
+        assert db.list_corrections(entity_id=TEMPERATURE) == []
+
+    def test_restoring_many_corrections_looks_the_entity_up_once(
+        self, db: PostgresAdapter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        start, end = self._range(db, TEMPERATURE)
+        result = db.apply_bulk_correction(
+            entity_id=TEMPERATURE,
+            start_ts=start,
+            end_ts=end,
+            strategy="constant",
+            value="20.0",
+            quality=Quality.FROZEN,
+            note=None,
+            created_by="pytest",
+        )
+        calls: list[str] = []
+        real = db.get_statistics_metadata
+
+        def counting(entity_id: str) -> Any:
+            calls.append(entity_id)
+            return real(entity_id)
+
+        monkeypatch.setattr(db, "get_statistics_metadata", counting)
+        outcome = db.restore_corrections(result.correction_ids, "pytest")
+        assert outcome.restored == result.applied
+        assert calls == [TEMPERATURE]
 
     def test_interpolate_strategy_ramps_linearly(self, db: PostgresAdapter) -> None:
         start, end = self._range(db, TEMPERATURE)
@@ -1402,6 +1567,45 @@ class TestBulkCorrectionIntegration:
         assert len(set(result.correction_ids)) == result.applied
         for correction_id in result.correction_ids:
             assert db.get_correction(correction_id).corrected_value == "20.0"
+
+    def test_two_identical_bulk_corrections_at_once_correct_each_row_once(
+        self, db: PostgresAdapter
+    ) -> None:
+        # Both see the same rows as correctable; the second must find them already
+        # corrected once the first has committed, not write a second audit row each.
+        start, end = self._range(db, TEMPERATURE)
+        barrier = threading.Barrier(3)
+        results: list[Any] = []
+
+        def run() -> None:
+            barrier.wait()
+            try:
+                results.append(
+                    db.apply_bulk_correction(
+                        entity_id=TEMPERATURE,
+                        start_ts=start,
+                        end_ts=end,
+                        strategy="constant",
+                        value="20.0",
+                        quality=Quality.FROZEN,
+                        note=None,
+                        created_by="pytest",
+                    )
+                )
+            except Exception as err:  # noqa: BLE001 - reported below
+                results.append(err)
+
+        threads = [threading.Thread(target=run) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+
+        assert all(not isinstance(r, Exception) for r in results), results
+        applied = sum(r.applied for r in results)
+        assert applied == 10
+        active = [c for c in db.list_corrections(entity_id=TEMPERATURE) if c.restored_at is None]
+        assert len({c.state_id for c in active}) == len(active) == 10
 
     def test_already_corrected_rows_are_skipped_not_failed(self, db: PostgresAdapter) -> None:
         start, end = self._range(db, TEMPERATURE)
@@ -2040,3 +2244,53 @@ class TestCorrectionKeepsAdjustments:
             assert totals() == pytest.approx(before)
         finally:
             _delete_bulk_test_entity(config, entity_id)
+
+
+class _SparseRig(Rig):
+    """The shared sparse-sensor scenarios, run against this server."""
+
+    def __init__(self, config: DatabaseConfig, adapter: PostgresAdapter) -> None:
+        super().__init__(f"sensor.sparse_{_RUN_TAG}_{next(_SPARSE_COUNTER)}")
+        self._conn = _raw_connection(config)
+        self._adapter = adapter
+
+    def run(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+        self._conn.execute(sql.replace("?", "%s"), params)
+
+    def fetch(self, sql: str, params: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+        cur = self._conn.execute(sql.replace("?", "%s"), params)
+        return [tuple(row.values()) for row in cur.fetchall()]
+
+    def many(self, sql: str, rows: list[tuple[Any, ...]]) -> None:
+        with self._conn.cursor() as cur:
+            cur.executemany(sql.replace("?", "%s"), rows)
+
+    def adapter(self) -> PostgresAdapter:
+        return self._adapter
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+_SPARSE_COUNTER = itertools.count()
+
+
+class TestSparseSensors:
+    """Sensors that report seldom, or several times to a bucket (see sparse_scenarios)."""
+
+    @pytest.fixture
+    def rig(self, config: DatabaseConfig, db: PostgresAdapter) -> Iterator[_SparseRig]:
+        rig = _SparseRig(config, db)
+        try:
+            yield rig
+        finally:
+            try:
+                rig.cleanup()
+            finally:
+                rig.close()
+
+    @pytest.mark.parametrize("scenario", SCENARIOS, ids=lambda f: f.__name__.removeprefix("check_"))
+    def test_the_statistics_match_what_home_assistant_would_have_stored(
+        self, rig: _SparseRig, scenario: Any
+    ) -> None:
+        scenario(rig)

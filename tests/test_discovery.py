@@ -7,8 +7,11 @@ whether or not one is present.
 
 from __future__ import annotations
 
+import http.client
 import json
 from typing import Any, Self
+
+import pytest
 
 from hr_config import AppConfig, DatabaseConfig, SQLiteConfig
 from hr_discovery import (
@@ -404,3 +407,42 @@ class TestApplyDiscoveredMariaDB:
         config = _mariadb_config(db_type="sqlite")
         discovered = DiscoveredMariaDB(host="discovered-host", port=1234, user=None, password=None)
         assert apply_discovered_mariadb(config, discovered) == config
+
+
+class TestSupervisorMisbehaving:
+    """Start-up asks Supervisor first, so nothing it does may stop the add-on starting."""
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            http.client.RemoteDisconnected("closed without a response"),
+            http.client.IncompleteRead(b"par"),
+            ConnectionResetError("reset by peer"),
+            OSError("network unreachable"),
+        ],
+    )
+    def test_a_dropped_connection_means_no_discovery(
+        self, monkeypatch: Any, error: Exception
+    ) -> None:
+        monkeypatch.setenv("SUPERVISOR_TOKEN", "token")
+
+        def fail(request: Any, timeout: float) -> None:
+            raise error
+
+        monkeypatch.setattr("urllib.request.urlopen", fail)
+        assert discover_mariadb() is None
+        assert discover_mqtt() is None
+
+    @pytest.mark.parametrize("body", [None, [], "text", 7])
+    def test_a_body_that_is_not_an_object_means_no_discovery(
+        self, monkeypatch: Any, body: Any
+    ) -> None:
+        monkeypatch.setenv("SUPERVISOR_TOKEN", "token")
+
+        class Response(_FakeResponse):
+            def __init__(self) -> None:
+                self._body = json.dumps(body).encode()
+
+        monkeypatch.setattr("urllib.request.urlopen", lambda request, timeout: Response())
+        assert discover_mariadb() is None
+        assert discover_mqtt() is None

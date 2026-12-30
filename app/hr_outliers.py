@@ -44,8 +44,10 @@ Pure module: no I/O, no SQL, no state.
 
 from __future__ import annotations
 
+import math
 import statistics as _statistics
 from dataclasses import dataclass
+from decimal import Decimal
 from itertools import groupby, pairwise
 
 from hr_models import HourlyExtreme, SensorTraits
@@ -171,6 +173,34 @@ def _robust_ratio(magnitude: float, neighbours: list[float]) -> float:
     return magnitude / baseline
 
 
+def _reverses(step: float, following: float) -> bool:
+    """Whether `following` undoes `step`, give or take a fifth."""
+    return step * following < 0 and abs(step + following) <= 0.2 * abs(step)
+
+
+# How many times over the threshold a spike scores for each whole reading it adds. Chosen
+# so a step of a few percent that goes straight back (noise on an idle counter) stays under
+# the default threshold while one of the reading's own size (100 up to 200 and back) is
+# far above it.
+IDLE_SPIKE_SCALE = 50.0
+
+
+def _idle_spike(increments: list[float], readings: list[Reading], index: int) -> float:
+    """How far out a step is that the counter immediately undoes, on an idle counter.
+
+    With most of the neighbourhood standing still there is no typical movement to
+    compare with, and the spread of a window that holds the step itself caps a spike's
+    score below the threshold (100 up to 5000 and back scored 2.6 against a threshold
+    of 3). What marks a spike is that the counter goes straight back; its size is
+    judged against the reading it left.
+    """
+    step = increments[index]
+    if index + 1 >= len(increments) or not _reverses(step, increments[index + 1]):
+        return 0.0
+    level = abs(readings[index].value)
+    return float("inf") if level == 0 else IDLE_SPIKE_SCALE * abs(step) / level
+
+
 def detect_counter_outliers(
     readings: list[Reading], threshold: float = DEFAULT_THRESHOLD
 ) -> list[Candidate]:
@@ -201,7 +231,10 @@ def detect_counter_outliers(
     for i, magnitude in enumerate(magnitudes):
         if magnitude <= COUNTER_STEP_RATIO * typical:
             continue
-        deviation = _robust_ratio(magnitude, _neighbourhood(magnitudes, i))
+        neighbours = _neighbourhood(magnitudes, i)
+        deviation = _robust_ratio(magnitude, neighbours)
+        if _statistics.median(neighbours) == 0:
+            deviation = max(deviation, _idle_spike(increments, readings, i))
         if deviation > threshold:
             candidates.append(
                 Candidate(ts=readings[i + 1].ts, value=readings[i + 1].value, deviation=deviation)
@@ -220,10 +253,18 @@ class Suspect:
 
 
 def _decimals(value: float) -> int:
+    """How many decimals a suggested value is rounded to, following its neighbours.
+
+    Three, plus any leading zeros of a small value, so that 0.00015 is not rounded to
+    nothing; and a plain whole number such as 20.0 keeps none.
+    """
     text = repr(value)
-    if "e" in text or text.endswith(".0"):
+    if text.endswith(".0"):
         return 0
-    return min(len(text.partition(".")[2]), 3)
+    exponent = Decimal(text).as_tuple().exponent
+    places = max(-exponent, 0) if isinstance(exponent, int) else 0
+    leading = 0 if value == 0 or abs(value) >= 1 else -math.floor(math.log10(abs(value))) - 1
+    return min(places, 3 + leading)
 
 
 def _interpolate(ts: float, before: Reading | None, after: Reading | None) -> float | None:
@@ -315,8 +356,10 @@ _POSSIBLE: dict[tuple[str, str], tuple[float | None, float | None]] = {
     ("battery", "%"): _PERCENT,
     ("moisture", "%"): _PERCENT,
     ("power_factor", "%"): (-100.5, 100.5),
-    ("atmospheric_pressure", "hPa"): (800.0, 1100.0),
-    ("atmospheric_pressure", "mbar"): (800.0, 1100.0),
+    # Station pressure, not pressure at sea level: La Paz is about 650 and the top of
+    # Everest about 330, so 800 would call real readings at altitude impossible.
+    ("atmospheric_pressure", "hPa"): (300.0, 1100.0),
+    ("atmospheric_pressure", "mbar"): (300.0, 1100.0),
     ("carbon_dioxide", "ppm"): _NEVER_NEGATIVE,
     ("pm25", "µg/m³"): _NEVER_NEGATIVE,
     ("illuminance", "lx"): _NEVER_NEGATIVE,

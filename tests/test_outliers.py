@@ -270,6 +270,18 @@ class TestDetectCounterOutliers:
         candidates = detect_counter_outliers(readings, threshold=3.0)
         assert 90000.0 in {c.value for c in candidates}
 
+    def test_a_spike_that_comes_straight_back_is_flagged_on_an_idle_counter(self) -> None:
+        # 100 up to 5000 and back scored 2.6 against the default threshold of 3, because
+        # the spread it was judged by included the spike itself.
+        values = [100.0] * 15 + [5000.0] + [100.0] * 14
+        candidates = detect_counter_outliers(_readings(*values), threshold=3.0)
+        assert 5000.0 in {c.value for c in candidates}
+
+    def test_an_idle_counters_small_step_that_goes_back_is_not_a_spike(self) -> None:
+        values = [100.0] * 15 + [102.0] + [100.0] * 14
+        candidates = detect_counter_outliers(_readings(*values), threshold=3.0)
+        assert 102.0 not in {c.value for c in candidates}
+
     def test_a_perfectly_flat_counter_flags_nothing(self) -> None:
         assert detect_counter_outliers(_readings(50.0, 50.0, 50.0, 50.0)) == []
 
@@ -447,3 +459,42 @@ class TestCounterRoundingIsNotASuspect:
         readings = [Reading(value=v, ts=float(i * 10)) for i, v in enumerate(values)]
 
         assert [c.ts for c in detect_counter_outliers(readings)] == []
+
+
+class TestSuggestionRounding:
+    @pytest.mark.parametrize(
+        ("value", "decimals"),
+        [
+            (20.0, 0),
+            (20.5, 1),
+            (20.123456, 3),
+            (0.00015, 5),
+            (1.5e-05, 6),
+            (5e-05, 5),
+            (1e16, 0),
+            (0.0, 0),
+        ],
+    )
+    def test_small_values_keep_their_significant_decimals(
+        self, value: float, decimals: int
+    ) -> None:
+        from hr_outliers import _decimals
+
+        assert _decimals(value) == decimals
+
+    def test_a_suggestion_between_tiny_neighbours_is_not_rounded_to_zero(self) -> None:
+        from hr_outliers import _interpolate
+
+        before = Reading(value=1.5e-05, ts=0.0)
+        after = Reading(value=2.5e-05, ts=20.0)
+        assert _interpolate(10.0, before, after) == pytest.approx(2.0e-05)
+
+
+class TestPossibleRange:
+    def test_station_pressure_at_altitude_is_not_impossible(self) -> None:
+        from hr_outliers import _why_wrong
+
+        traits = SensorTraits("atmospheric_pressure", "hPa")
+        assert _why_wrong(650.0, traits) is None
+        assert _why_wrong(250.0, traits) == "impossible atmospheric pressure: too low"
+        assert _why_wrong(1200.0, traits) == "impossible atmospheric pressure: too high"

@@ -39,6 +39,7 @@ class FakeMqttClient:
         self.loop_stopped = False
         self.disconnected = False
         self.published: list[tuple[str, str, bool]] = []
+        self.on_connect: Any = None
 
     def will_set(self, topic: str, payload: str, retain: bool = False) -> None:
         self.will = (topic, payload, retain)
@@ -217,6 +218,42 @@ class _RecordingEvent(threading.Event):
         return super().wait(timeout)
 
 
+class TestReconnect:
+    """After a broker restart or a dropped network the entity must come back."""
+
+    @staticmethod
+    def _reconnect(client: FakeMqttClient) -> None:
+        client.on_connect(client, None, {}, 0, None)
+
+    def test_the_first_connection_publishes_once(self) -> None:
+        client = FakeMqttClient()
+        MqttPublisher(client, _DISCOVERED, "0.1.0").connect()
+        before = len(client.published)
+        self._reconnect(client)  # paho's own callback for that first connection
+        assert len(client.published) == before
+
+    def test_a_reconnection_republishes_discovery_availability_and_state(self) -> None:
+        client = FakeMqttClient()
+        publisher = MqttPublisher(client, _DISCOVERED, "0.1.0")
+        publisher.connect()
+        publisher.publish_needs_review(True)
+        self._reconnect(client)
+        client.published.clear()
+        self._reconnect(client)
+        topics = [(topic, payload) for topic, payload, retain in client.published if retain]
+        assert (_availability_topic(), "online") in topics
+        assert any(topic == _discovery_topic() for topic, _ in topics)
+        assert (_state_topic(), "ON") in topics
+
+    def test_a_reconnection_before_any_state_publishes_no_state(self) -> None:
+        client = FakeMqttClient()
+        MqttPublisher(client, _DISCOVERED, "0.1.0").connect()
+        self._reconnect(client)
+        client.published.clear()
+        self._reconnect(client)
+        assert all(topic != _state_topic() for topic, _, _ in client.published)
+
+
 class TestRunPublisherLoop:
     def test_publishes_immediately_then_stops_cleanly(self, monkeypatch: Any) -> None:
         client = FakeMqttClient()
@@ -251,6 +288,40 @@ class TestRunPublisherLoop:
         stop_event = threading.Event()
         stop_event.set()  # loop would exit immediately anyway; connect fails first
         run_publisher_loop(_DISCOVERED, "0.1.0", lambda: True, stop_event)
+
+    def test_a_broker_that_starts_later_is_connected_to_on_a_later_try(
+        self, monkeypatch: Any
+    ) -> None:
+        attempts = {"count": 0}
+        clients: list[FakeMqttClient] = []
+
+        class _LateBroker(FakeMqttClient):
+            def connect(self, host: str, port: int, keepalive: int = 60) -> None:
+                attempts["count"] += 1
+                if attempts["count"] < 3:
+                    raise OSError("connection refused")
+                super().connect(host, port, keepalive)
+
+        def make(callback_api_version: Any) -> FakeMqttClient:
+            clients.append(_LateBroker())
+            return clients[-1]
+
+        monkeypatch.setattr("hr_mqtt.mqtt.Client", make)
+        stop_event = threading.Event()
+        thread = threading.Thread(
+            target=run_publisher_loop,
+            args=(_DISCOVERED, "0.1.0", lambda: True, stop_event),
+            kwargs={"poll_interval": 0.05},
+        )
+        thread.start()
+        deadline = time.time() + 5
+        while time.time() < deadline and not any(c.published for c in clients):
+            time.sleep(0.02)
+        stop_event.set()
+        thread.join(timeout=5)
+
+        assert attempts["count"] == 3
+        assert (_availability_topic(), "online", True) in clients[-1].published
 
     def test_a_connection_failure_is_logged_with_the_real_error(
         self, monkeypatch: Any, caplog: pytest.LogCaptureFixture

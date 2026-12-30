@@ -113,10 +113,13 @@
     }).join('');
   }
 
-  async function load() {
+  // `keep` leaves the rows on screen while the new ones are read, which is what a
+  // reload in the background wants: wiping them collapses the page and throws a
+  // reader who has scrolled down back to the top.
+  async function load(keep = false) {
     syncUrl();
     updateSortIndicators();
-    rows.innerHTML = '<tr><td colspan="5" class="muted">Loading…</td></tr>';
+    if (!keep) rows.innerHTML = '<tr><td colspan="5" class="muted">Loading…</td></tr>';
     const params = new URLSearchParams({ limit: PAGE_SIZE, offset, sort, dir: sortDir });
     if (search.value.trim()) params.set('search', search.value.trim());
     if (typeFilter.value) params.set('type', typeFilter.value);
@@ -170,6 +173,6 @@
     load();
   });
 
-  document.addEventListener('hr:reload-entities', load);
+  document.addEventListener('hr:reload-entities', () => load(true));
   load();
 })();

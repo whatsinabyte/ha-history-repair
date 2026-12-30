@@ -31,9 +31,9 @@ COPY config.yaml /
 COPY run.sh /
 RUN chmod a+x /run.sh
 
-LABEL org.opencontainers.image.title="History Corrections"
+LABEL org.opencontainers.image.title="History Repair"
 LABEL org.opencontainers.image.description="Correct outlier values in the Home Assistant recorder history"
-LABEL org.opencontainers.image.source="https://github.com/whatsinabyte/ha-history-corrections"
+LABEL org.opencontainers.image.source="https://github.com/whatsinabyte/ha-history-repair"
 LABEL org.opencontainers.image.licenses="MIT"
 
 # Python becomes PID 1 via exec in run.sh and receives signals directly

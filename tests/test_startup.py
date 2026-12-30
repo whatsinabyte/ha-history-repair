@@ -84,6 +84,26 @@ class TestDescribeTheDatabaseTarget:
         assert history_repair._describe_db_target(config) == "mariadb:(unconfigured)"
 
 
+class TestNeedsReview:
+    def test_nothing_needs_review_before_onboarding_and_nothing_is_queried(self) -> None:
+        adapter = FakeAdapter()
+        adapter.health = HealthReport(connected=True, audit_table_ready=False)
+
+        def fail() -> list[Any]:
+            raise AssertionError("there is no audit table to ask")
+
+        adapter.find_orphaned_corrections = fail  # type: ignore[method-assign]
+        assert history_repair.needs_review(adapter) is False
+
+    def test_after_onboarding_it_follows_the_orphaned_corrections(self) -> None:
+        adapter = FakeAdapter()
+        adapter.health = HealthReport(connected=True, audit_table_ready=True)
+        adapter.find_orphaned_corrections = list  # type: ignore[method-assign]
+        assert history_repair.needs_review(adapter) is False
+        adapter.find_orphaned_corrections = lambda: [object()]  # type: ignore[method-assign]
+        assert history_repair.needs_review(adapter) is True
+
+
 class TestStartupHealth:
     @staticmethod
     def _adapter(**health: Any) -> FakeAdapter:
