@@ -14,10 +14,13 @@ All notable changes to this project are documented here. The format follows
   that is left was not rebuilt.
 
 ### Changed
+- A sensor opened inside the list had no padding at its left and right: its title, controls, graph
+  and suspects sat against the edge of their block, while the correction panel below them did not.
+  They now have the panel's 20 px (14 px on a phone).
 - Moving an end of a range selection no longer re-zooms the graph on every click, which made
   the selection seem to jump and the time axis change its numbers. The graph is framed when the
-  range opens and moves only when an end would leave it. The ends are labelled left and right
-  edge, their buttons say "reading", and the heading shows how much time the selection covers.
+  range opens and moves only when an end would leave it. The ends are labelled left and right,
+  their buttons say "reading", and the heading shows how much time the selection covers.
 - An entity that was removed from Home Assistant now shows its last reading in the list,
   marked "removed", where the value column was blank. Home Assistant ends a removed entity's
   history with an empty row, and the list showed that row; the time column still shows when it
