@@ -24,4 +24,4 @@ pytest-playwright>=0.10.0
 # [binary] here but not in app/requirements.txt: development is on glibc
 # macOS/Linux where the wheel installs cleanly, while the Alpine image
 # needs the pure-Python build against apk's libpq instead.
-psycopg[binary]>=3.3.10
+psycopg[binary]>=3.3.11
