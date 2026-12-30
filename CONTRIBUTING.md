@@ -144,6 +144,27 @@ HR_MQTT_TEST_HOST=127.0.0.1 HR_MQTT_TEST_PORT=1893 \
   .venv-check/bin/python -m pytest tests/test_mqtt_integration.py
 ```
 
+### Statistics computed by Home Assistant
+
+`test_statistics_fidelity.py` checks this project's statistics arithmetic against rows
+that Home Assistant itself wrote. A running instance (`./dev/ha_core.sh start`) only
+produces them as the clock passes: a 5-minute row every five minutes, an hourly one on
+the hour. `dev/ha_inprocess.py` gets the same rows without waiting. It starts Home
+Assistant inside the process, writes readings dated over the last six hours (an
+arithmetic-mean sensor and an energy counter with a meter reset in it) and hands each
+period to Home Assistant's own statistics compiler. It takes under a minute and needs
+no containers; the first run lets Home Assistant install the packages its default
+components need into `.venv-ha-schema`:
+
+```bash
+PATH="$PWD/.venv-ha-schema/bin:$PATH" \
+  .venv-ha-schema/bin/python dev/ha_inprocess.py .devdb/sqlite/ha_test_inprocess.db
+HR_HA_SQLITE=.devdb/sqlite/ha_test_inprocess.db \
+  .venv-check/bin/python -m pytest tests/test_statistics_fidelity.py
+```
+
+The live WebSocket checks in `test_ha_api_live.py` still need the running instance.
+
 ## Checking the packaging
 
 The app is installed by Supervisor building the Dockerfile on the user's own
