@@ -95,6 +95,12 @@
       const value = entity.last_value === null || entity.last_value === undefined
         ? '—'
         : `${HC.escape(entity.last_value)}${entity.unit ? ' ' + HC.escape(entity.unit) : ''}`;
+      // Home Assistant ends the history of a removed entity with an empty row: the value
+      // shown is the last reading before it, and the time is when the entity went.
+      const removedNote = entity.removed
+        ? ' <span class="pill" title="This entity was removed from Home Assistant. '
+          + 'The value is its last reading, and the time is when it was removed.">removed</span>'
+        : '';
       const corrections = entity.correction_count
         ? `<span class="pill corrected">${entity.correction_count}</span>`
         : '<span class="muted">—</span>';
@@ -106,7 +112,7 @@
       return `<tr>
         <td data-label="Entity"><a href="${href}">${name}</a></td>
         <td data-label="Type">${typePill(entity.sensor_type)}</td>
-        <td class="mono" data-label="Last state value">${value}</td>
+        <td class="mono" data-label="Last state value">${value}${removedNote}</td>
         <td class="muted col-updated" data-label="Last updated">${HC.escape(HC.formatTime(entity.last_updated_ts))}</td>
         <td data-label="Corrections">${corrections}</td>
       </tr>`;

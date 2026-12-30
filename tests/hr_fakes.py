@@ -29,7 +29,7 @@ from hr_models import (
     StatisticsMetadata,
     StatisticsRow,
 )
-from hr_sql_utils import to_float
+from hr_sql_utils import is_removed, require_numeric_state, to_float
 from hr_statistics import Reading
 
 
@@ -97,12 +97,15 @@ class FakeAdapter(DatabaseAdapter):
 
     # -- reads -------------------------------------------------------------
 
-    def _latest_state(self, entity_id: str) -> tuple[str | None, float | None]:
+    def _latest_state(self, entity_id: str) -> tuple[str | None, float | None, bool]:
+        """(last value, time of the newest row, whether that row is a removal)."""
         rows = [(ts, value) for owner, ts, value in self.states.values() if owner == entity_id]
         if not rows:
-            return None, None
-        ts, value = max(rows, key=lambda r: r[0])
-        return value, ts
+            return None, None, False
+        newest_ts, newest = max(rows, key=lambda r: r[0])
+        valued = [r for r in rows if r[1] not in (None, "")]
+        value = max(valued, key=lambda r: r[0])[1] if valued else None
+        return value, newest_ts, is_removed(newest_ts, newest)
 
     def _correction_count(self, entity_id: str) -> int:
         return len(
@@ -121,12 +124,13 @@ class FakeAdapter(DatabaseAdapter):
         `corrections` on every read here, the same way a real adapter's own
         query always reflects the current data rather than a cached snapshot.
         """
-        value, ts = self._latest_state(entity.entity_id)
+        value, ts, removed = self._latest_state(entity.entity_id)
         return replace(
             entity,
             last_value=value,
             last_updated_ts=ts,
             correction_count=self._correction_count(entity.entity_id),
+            removed=removed,
         )
 
     def _matching(self, search: str | None, sensor_type: SensorType | None) -> list[Entity]:
@@ -371,6 +375,7 @@ class FakeAdapter(DatabaseAdapter):
                 f"This value changed since you loaded it: it now reads '{current}', "
                 f"not '{expected_original}'."
             )
+        require_numeric_state(current)
 
         correction = Correction(
             id=self._next_correction_id,
@@ -475,7 +480,7 @@ class FakeAdapter(DatabaseAdapter):
         rows = [
             (state_id, ts, value, state_id in active_state_ids)
             for state_id, (owner, ts, value) in self.states.items()
-            if owner == entity_id and start_ts <= ts < end_ts
+            if owner == entity_id and start_ts <= ts < end_ts and to_float(value) is not None
         ]
         rows.sort(key=lambda r: r[1])
         return rows
