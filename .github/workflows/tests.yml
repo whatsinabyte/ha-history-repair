@@ -19,7 +19,7 @@ jobs:
     # Runs .pre-commit-config.yaml itself, not just the tools it wraps: the pytest
     # job already enforces those, so this one exists to notice the config rotting
     # or its pinned ruff drifting from requirements-dev.txt.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -50,7 +50,7 @@ jobs:
 
   pytest:
     name: pytest (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -77,7 +77,15 @@ jobs:
       # every one of those ~110 tests fails immediately with "browser not
       # found", not a real test failure.
       - name: Install Playwright browsers
-        run: playwright install --with-deps chromium webkit
+        timeout-minutes: 20
+        run: |
+          # The system libraries come from Ubuntu's mirror through apt, which now and then
+          # crawls or stalls; a stalled attempt is cut off and tried again.
+          for attempt in 1 2 3; do
+            if timeout 300 playwright install --with-deps chromium webkit; then exit 0; fi
+            echo "Attempt $attempt did not finish; trying again."
+          done
+          exit 1
 
       - name: Ruff check
         run: ruff check app/ tests/
@@ -103,7 +111,7 @@ jobs:
     # whole suite against real servers, each carrying Home Assistant's own recorder
     # schema, which is where the SQL that writes to a user's recorder is checked.
     name: database integration
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
       mariadb:
@@ -162,7 +170,15 @@ jobs:
           .venv-ha-schema/bin/pip install -r requirements-ha-schema.txt
 
       - name: Install Playwright browsers
-        run: .venv-check/bin/playwright install --with-deps chromium webkit
+        timeout-minutes: 20
+        run: |
+          # The system libraries come from Ubuntu's mirror through apt, which now and then
+          # crawls or stalls; a stalled attempt is cut off and tried again.
+          for attempt in 1 2 3; do
+            if timeout 300 .venv-check/bin/playwright install --with-deps chromium webkit; then exit 0; fi
+            echo "Attempt $attempt did not finish; trying again."
+          done
+          exit 1
 
       - name: Start the MQTT broker
         run: |
@@ -202,7 +218,7 @@ jobs:
 
   docker:
     name: App image builds
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
