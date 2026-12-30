@@ -18,6 +18,14 @@ points at one:
     HR_HA_DSN=mysql://hatest:hatest@127.0.0.1:3402/ha_test_core \\
       .venv-check/bin/python -m pytest tests/test_statistics_fidelity.py
 
+or, without waiting for the clock, against statistics that Home Assistant's own code compiled
+from readings dated in the past (about a minute, no containers):
+
+    PATH="$PWD/.venv-ha-schema/bin:$PATH" \\
+      .venv-ha-schema/bin/python dev/ha_inprocess.py .devdb/sqlite/ha_test_inprocess.db
+    HR_HA_SQLITE=.devdb/sqlite/ha_test_inprocess.db \\
+      .venv-check/bin/python -m pytest tests/test_statistics_fidelity.py
+
 Never point HR_HA_DSN at a production instance. These tests only read, but the
 guard below refuses anything not named ha_test* regardless.
 """
@@ -31,8 +39,10 @@ from urllib.parse import urlparse
 
 import pytest
 
-from hr_config import DatabaseConfig
+from hr_config import DatabaseConfig, SQLiteConfig
+from hr_db import DatabaseAdapter
 from hr_mariadb import MariaDBAdapter
+from hr_sqlite import SQLiteAdapter
 from hr_statistics import (
     HOURLY_SECONDS,
     SHORT_TERM_SECONDS,
@@ -50,9 +60,13 @@ TOLERANCE = 1e-6
 ARITHMETIC = 1
 
 _DSN = os.environ.get("HR_HA_DSN")
+_SQLITE = os.environ.get("HR_HA_SQLITE")
 
 pytestmark = [
-    pytest.mark.skipif(not _DSN, reason="HR_HA_DSN is not set; see this module's docstring"),
+    pytest.mark.skipif(
+        not (_DSN or _SQLITE),
+        reason="neither HR_HA_DSN nor HR_HA_SQLITE is set; see this module's docstring",
+    ),
     # ha_test_core (HR_HA_DSN) is one live, un-cloned Home Assistant instance
     # shared with test_ha_api_live.py — unlike ha_test (HR_TEST_DSN), which
     # every xdist worker clones for itself. That other file's hourly-import
@@ -66,7 +80,14 @@ pytestmark = [
 
 
 @pytest.fixture(scope="session")
-def ha_db() -> MariaDBAdapter:
+def ha_db() -> DatabaseAdapter:
+    if _SQLITE:
+        if not os.path.basename(_SQLITE).startswith("ha_test"):
+            raise AssertionError(
+                f"HR_HA_SQLITE points at '{_SQLITE}', which is not a disposable test "
+                "database. Refusing to run."
+            )
+        return SQLiteAdapter(SQLiteConfig(path=os.path.abspath(_SQLITE)))
     parsed = urlparse(_DSN or "")
     name = (parsed.path or "/").lstrip("/")
     if not name.startswith("ha_test"):
@@ -86,7 +107,7 @@ def ha_db() -> MariaDBAdapter:
 
 
 @pytest.fixture(scope="session")
-def measurement_sensors(ha_db: MariaDBAdapter) -> list[str]:
+def measurement_sensors(ha_db: DatabaseAdapter) -> list[str]:
     """Entity ids Home Assistant is producing arithmetic-mean statistics for."""
     found = [
         entity.entity_id
@@ -102,7 +123,7 @@ def measurement_sensors(ha_db: MariaDBAdapter) -> list[str]:
 
 class TestShortTermFidelity:
     def test_recomputed_buckets_match_home_assistant(
-        self, ha_db: MariaDBAdapter, measurement_sensors: list[str]
+        self, ha_db: DatabaseAdapter, measurement_sensors: list[str]
     ) -> None:
         compared = 0
         mismatches: list[str] = []
@@ -145,7 +166,7 @@ class TestShortTermFidelity:
         )
 
     def test_a_plain_average_would_disagree(
-        self, ha_db: MariaDBAdapter, measurement_sensors: list[str]
+        self, ha_db: DatabaseAdapter, measurement_sensors: list[str]
     ) -> None:
         """The design document's formula must actually be wrong, not equivalent.
 
@@ -183,7 +204,7 @@ class TestShortTermFidelity:
 
 class TestHourlyFidelity:
     def test_hourly_rows_summarise_the_short_term_ones(
-        self, ha_db: MariaDBAdapter, measurement_sensors: list[str]
+        self, ha_db: DatabaseAdapter, measurement_sensors: list[str]
     ) -> None:
         compared = 0
         mismatches: list[str] = []
@@ -250,7 +271,7 @@ class TestHourlyFidelity:
 
 class TestCounterShape:
     def test_hourly_state_and_sum_come_from_the_last_short_term_row(
-        self, ha_db: MariaDBAdapter
+        self, ha_db: DatabaseAdapter
     ) -> None:
         """Not summed — copied from the final 5-minute row of the hour.
 
@@ -307,16 +328,16 @@ class TestReadOnlyAgainstAnyRecorder:
     returning data.
     """
 
-    def test_the_development_instance_has_no_audit_table(self, ha_db: MariaDBAdapter) -> None:
+    def test_the_development_instance_has_no_audit_table(self, ha_db: DatabaseAdapter) -> None:
         assert ha_db.check_health().audit_table_ready is False
 
-    def test_entities_still_list(self, ha_db: MariaDBAdapter) -> None:
+    def test_entities_still_list(self, ha_db: DatabaseAdapter) -> None:
         entities = ha_db.list_entities(limit=50)
         assert entities
         assert all(entity.correction_count == 0 for entity in entities)
 
     def test_history_still_loads_with_nothing_marked(
-        self, ha_db: MariaDBAdapter, measurement_sensors: list[str]
+        self, ha_db: DatabaseAdapter, measurement_sensors: list[str]
     ) -> None:
         series = ha_db.fetch_states(measurement_sensors[0], 0, 2_000_000_000)
         assert series.points
@@ -331,7 +352,7 @@ class TestCounterChainFidelity:
     checks the chain we actually implement against a real recorder's numbers.
     """
 
-    def _counters(self, ha_db: MariaDBAdapter) -> list[str]:
+    def _counters(self, ha_db: DatabaseAdapter) -> list[str]:
         found = [
             entity.entity_id
             for entity in ha_db.list_entities(limit=200)
@@ -342,7 +363,7 @@ class TestCounterChainFidelity:
             pytest.skip("the development instance has no counter statistics yet")
         return found
 
-    def test_the_chain_reproduces_home_assistants_sums(self, ha_db: MariaDBAdapter) -> None:
+    def test_the_chain_reproduces_home_assistants_sums(self, ha_db: DatabaseAdapter) -> None:
         from hr_statistics import CounterBucket, cascade_sums
 
         compared = 0
@@ -385,7 +406,7 @@ class TestCounterChainFidelity:
         )
 
     def test_sum_increments_equal_state_increments_while_rising(
-        self, ha_db: MariaDBAdapter
+        self, ha_db: DatabaseAdapter
     ) -> None:
         """The relationship the whole cascade rests on, checked on real data."""
         for entity_id in self._counters(ha_db):
