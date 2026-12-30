@@ -44,6 +44,7 @@
     start: document.getElementById('bulk-start'),
     end: document.getElementById('bulk-end'),
     total: document.getElementById('bulk-total'),
+    span: document.getElementById('bulk-span'),
     skipRow: document.getElementById('bulk-skip-row'),
     skip: document.getElementById('bulk-skip'),
     form: document.getElementById('bulk-form'),
@@ -1362,7 +1363,33 @@
     drawSelection();
   }
 
-  function showRange() {
+  /* Widens the view just enough to keep both edges of the selection on the graph, and
+     leaves it alone while they are in view, so that pushing an edge moves only the
+     selection and not the axis under it. */
+  function keepSelectionInView() {
+    const scale = chart.options.scales.x;
+    if (scale.min === undefined || scale.max === undefined) return;
+    const from = points[edges.first].ts * 1000;
+    const to = points[edges.last].ts * 1000;
+    const margin = Math.max((to - from) / 4, 1000);
+    if (from >= scale.min && to <= scale.max) return;
+    if (from < scale.min) scale.min = from - margin;
+    if (to > scale.max) scale.max = to + margin;
+    drawPoints();
+  }
+
+  /* "5 min", "2 h 10 min": how much time the selected readings cover. */
+  function spanText(seconds) {
+    if (seconds < 1) return '';
+    if (seconds < 90) return `${Math.round(seconds)} s`;
+    const minutes = Math.round(seconds / 60);
+    if (minutes < 90) return `${minutes} min`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 48) return `${hours} h${minutes % 60 ? ` ${minutes % 60} min` : ''}`;
+    return `${Math.round(minutes / 1440)} days`;
+  }
+
+  function showRange(frame = false) {
     const from = points[edges.first];
     const to = points[edges.last];
     bulkRange = { startTs: from.ts, endTs: to.ts + 0.001 }; /* the end is exclusive */
@@ -1371,6 +1398,8 @@
     bulkFields.start.textContent = label(from);
     bulkFields.end.textContent = label(to);
     bulkFields.total.textContent = edges.last - edges.first + 1;
+    const covered = spanText(to.ts - from.ts);
+    bulkFields.span.textContent = covered ? ` · ${covered}` : '';
     bulkPanel.querySelectorAll('[data-step]').forEach((button) => {
       const at = edges[button.dataset.edge === 'start' ? 'first' : 'last'];
       const limit = Number(button.dataset.step) < 0
@@ -1378,7 +1407,12 @@
         : (button.dataset.edge === 'start' ? edges.last : points.length - 1);
       button.disabled = at === limit;
     });
-    frameSelection();
+    if (frame) {
+      frameSelection();
+    } else {
+      keepSelectionInView();
+      drawSelection();
+    }
 
     /* Saving waits for the server's view of the new range. */
     bulkFields.save.disabled = true;
@@ -1442,7 +1476,7 @@
     if (window.matchMedia('(max-width: 900px)').matches) {
       chartWrap.scrollIntoView({ block: 'start' });
     }
-    showRange();
+    showRange(true);
   }
 
   function closeRange() {
