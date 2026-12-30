@@ -1,5 +1,5 @@
 name: "History Repair"
-version: "0.2.0"
+version: "0.2.1"
 slug: "history_repair"
 # Prebuilt multi-arch images are not published while the add-on is still under
 # active local development — Supervisor building from source on-device via the
