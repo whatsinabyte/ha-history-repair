@@ -83,6 +83,7 @@ from hr_sql_utils import (
     device_class_of,
     effective_sensor_type,
     escape_like,
+    is_removed,
     is_total_increasing,
     require_numeric_state,
     source_of,
@@ -630,6 +631,7 @@ class SQLiteAdapter(DatabaseAdapter):
               m.entity_id,
               s.state                 AS last_value,
               m.latest_ts             AS last_updated_ts,
+              m.newest_state          AS newest_state,
               m.unit                  AS unit,
               m.has_sum               AS has_sum,
               m.has_mean              AS has_mean,
@@ -639,12 +641,18 @@ class SQLiteAdapter(DatabaseAdapter):
               SELECT sm.metadata_id, sm.entity_id,
                 stm.unit_of_measurement AS unit,
                 {self._sensor_type_columns()},
+                -- The newest row that holds a value: Home Assistant ends an entity's history
+                -- with an empty row when it is removed, and that is not a reading.
                 (SELECT s2.state_id FROM states s2
                   WHERE s2.metadata_id = sm.metadata_id
+                    AND s2.state IS NOT NULL AND s2.state <> ''
                   ORDER BY s2.last_updated_ts DESC LIMIT 1) AS last_state_id,
                 (SELECT s2.last_updated_ts FROM states s2
                   WHERE s2.metadata_id = sm.metadata_id
                   ORDER BY s2.last_updated_ts DESC LIMIT 1) AS latest_ts,
+                (SELECT s2.state FROM states s2
+                  WHERE s2.metadata_id = sm.metadata_id
+                  ORDER BY s2.last_updated_ts DESC LIMIT 1) AS newest_state,
                 {correction_expr} AS correction_count
               FROM states_meta sm
               LEFT JOIN statistics_meta stm ON stm.statistic_id = sm.entity_id
@@ -704,7 +712,12 @@ class SQLiteAdapter(DatabaseAdapter):
               sm.metadata_id,
               sm.entity_id,
               s.state                 AS last_value,
-              s.last_updated_ts       AS last_updated_ts,
+              (SELECT s3.last_updated_ts FROM states s3
+                WHERE s3.metadata_id = sm.metadata_id
+                ORDER BY s3.last_updated_ts DESC LIMIT 1) AS last_updated_ts,
+              (SELECT s3.state FROM states s3
+                WHERE s3.metadata_id = sm.metadata_id
+                ORDER BY s3.last_updated_ts DESC LIMIT 1) AS newest_state,
               stm.unit_of_measurement AS unit,
               {self._sensor_type_columns()},
               sa.shared_attrs         AS shared_attrs
@@ -712,6 +725,7 @@ class SQLiteAdapter(DatabaseAdapter):
             LEFT JOIN states s ON s.state_id = (
               SELECT s2.state_id FROM states s2
                WHERE s2.metadata_id = sm.metadata_id
+                 AND s2.state IS NOT NULL AND s2.state <> ''
                ORDER BY s2.last_updated_ts DESC LIMIT 1)
             LEFT JOIN state_attributes sa ON sa.attributes_id = s.attributes_id
             LEFT JOIN statistics_meta stm ON stm.statistic_id = sm.entity_id
@@ -755,6 +769,7 @@ class SQLiteAdapter(DatabaseAdapter):
             unit=row["unit"],
             last_value=row["last_value"],
             last_updated_ts=row["last_updated_ts"],
+            removed=is_removed(row["last_updated_ts"], row["newest_state"]),
             correction_count=counts.get(row["entity_id"], 0),
         )
 
@@ -1865,11 +1880,9 @@ class SQLiteAdapter(DatabaseAdapter):
 
         return self.get_correction(correction_id)
 
-    def _restore_statistics(self, cur: Any, correction: sqlite3.Row) -> None:
-        stats_metadata = self.get_statistics_metadata(correction["entity_id"])
-        if stats_metadata is None:
-            return
-
+    def _restore_statistics(
+        self, cur: Any, correction: sqlite3.Row, stats_metadata_id: int
+    ) -> None:
         state_ts = float(correction["state_ts"])
 
         cur.execute(
@@ -1879,7 +1892,7 @@ class SQLiteAdapter(DatabaseAdapter):
                 correction["orig_sst_mean"],
                 correction["orig_sst_min"],
                 correction["orig_sst_max"],
-                stats_metadata.id,
+                stats_metadata_id,
                 bucket_start(state_ts, SHORT_TERM_SECONDS),
             ),
         )
@@ -1890,7 +1903,7 @@ class SQLiteAdapter(DatabaseAdapter):
                 correction["orig_stat_mean"],
                 correction["orig_stat_min"],
                 correction["orig_stat_max"],
-                stats_metadata.id,
+                stats_metadata_id,
                 bucket_start(state_ts, HOURLY_SECONDS),
             ),
         )
@@ -2037,7 +2050,7 @@ class SQLiteAdapter(DatabaseAdapter):
             cur, correction["entity_id"], stats_metadata_id, state_ts
         )
         if alone:
-            self._restore_statistics(cur, correction)
+            self._restore_statistics(cur, correction, stats_metadata_id)
 
     def find_orphaned_corrections(self) -> list[Correction]:
         # LEFT JOIN so a states row purged by the recorder (not merely

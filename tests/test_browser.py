@@ -363,6 +363,20 @@ class TestEntityBrowser:
         expect(row).to_be_visible()
         expect(row.locator(".pill")).to_have_text("measurement")
 
+    def test_a_removed_entity_shows_its_last_reading_and_says_it_was_removed(
+        self, page: Any, adapter: FakeAdapter
+    ) -> None:
+        adapter.add_entity("sensor.gone", SensorType.MEASUREMENT)
+        adapter.add_state("sensor.gone", 800, SEED_TIMESTAMPS[0] - 7200, "21.5")
+        adapter.add_state("sensor.gone", 801, SEED_TIMESTAMPS[0] - 3600, "")
+        _goto(page, "/")
+        row = page.locator("tr", has_text="sensor.gone")
+        expect(row).to_contain_text("21.5")
+        expect(row.locator(".pill", has_text="removed")).to_be_visible()
+        expect(
+            page.locator("tr", has_text=ENTITY).locator(".pill", has_text="removed")
+        ).to_have_count(0)
+
     def test_search_filters_the_table(self, page: Any, adapter: FakeAdapter) -> None:
         adapter.add_entity("sensor.garden_humidity")
         _goto(page, "/")

@@ -140,7 +140,9 @@ calculated from. A bulk correction over a range leaves them as they are.
 Below it, the entity list shows everything with recorded history. Filter by
 entity ID, or by type (Measurement/Counter/Unknown — see [Counter and energy
 sensors](#counter-and-energy-sensors) below for what that means), and sort by
-entity, last updated, or how many corrections it already has. On a sensor's
+entity, last updated, or how many corrections it already has. An entity that was
+removed from Home Assistant keeps its last reading in the list, marked **removed**,
+and its last-updated time is when it was removed. On a sensor's
 own page, the sidebar (the **Sensors** button on a phone) moves to another one, and
 **All sensors and problems** at its top leads back to the first screen.
 

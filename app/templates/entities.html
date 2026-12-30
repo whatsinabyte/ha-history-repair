@@ -47,8 +47,8 @@
         <tr>
           <th class="sortable" data-sort="entity_id" title="The entity_id Home Assistant uses internally, e.g. sensor.living_room_temperature.">Entity</th>
           <th title="Measurement (a Mean/Min/Max statistic, like a temperature or a calculated ratio) and Counter (a Sum statistic — an energy, water, or gas total) sensors can both be corrected. Unknown means Home Assistant recorded no statistics of any kind for it — states can still be corrected, but there is nothing to keep in sync.">Type</th>
-          <th title="The most recent value the recorder has stored for this entity.">Last state value</th>
-          <th class="col-updated sortable" data-sort="last_updated" title="When that last value was recorded.">Last updated</th>
+          <th title="The most recent value the recorder has stored for this entity. For an entity that was removed from Home Assistant, its last reading.">Last state value</th>
+          <th class="col-updated sortable" data-sort="last_updated" title="When the newest row was recorded: for a removed entity, when it was removed.">Last updated</th>
           <th class="sortable" data-sort="corrections" title="How many active (not restored) corrections exist for this entity.">Corrections</th>
         </tr>
       </thead>

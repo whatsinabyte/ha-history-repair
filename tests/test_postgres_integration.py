@@ -26,6 +26,7 @@ import contextlib
 import itertools
 import os
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -1484,7 +1485,80 @@ class TestSchemaOfTheLoginRole:
             conn.close()
 
 
+def _add_removal_row(config: DatabaseConfig, entity_id: str, ts: float) -> None:
+    """The empty row Home Assistant writes when an entity is removed."""
+    conn = _raw_connection(config)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT metadata_id FROM states_meta WHERE entity_id = %s", (entity_id,))
+            metadata_id = cur.fetchone()["metadata_id"]
+            cur.execute(
+                "INSERT INTO states (metadata_id, state, last_updated_ts, last_reported_ts) "
+                "VALUES (%s, '', %s, %s)",
+                (metadata_id, ts, ts),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestRemovedEntity:
+    """An entity whose history ends with Home Assistant's removal row."""
+
+    BASE = time.time() - 86400
+
+    @pytest.fixture
+    def removed_entity(self, config: DatabaseConfig, request: Any) -> Iterator[str]:
+        entity_id = f"sensor.removed_it_{request.node.name.lower()[:40]}"
+        _create_bulk_test_entity(
+            config, entity_id, [(self.BASE, "10.0"), (self.BASE + 300, "21.5")]
+        )
+        _add_removal_row(config, entity_id, self.BASE + 600)
+        try:
+            yield entity_id
+        finally:
+            _delete_bulk_test_entity(config, entity_id)
+
+    def test_the_last_reading_is_shown_and_the_removal_is_flagged(
+        self, db: PostgresAdapter, removed_entity: str
+    ) -> None:
+        [listed] = db.list_entities(search=removed_entity)
+        assert (listed.last_value, listed.removed) == ("21.5", True)
+        # The time is when it was removed, not when the last reading came in.
+        assert listed.last_updated_ts == pytest.approx(self.BASE + 600)
+
+    def test_the_entity_page_reads_the_same(self, db: PostgresAdapter, removed_entity: str) -> None:
+        entity = db.get_entity(removed_entity)
+        assert (entity.last_value, entity.removed) == ("21.5", True)
+        assert entity.last_updated_ts == pytest.approx(self.BASE + 600)
+
+    def test_an_entity_still_reporting_is_not_flagged(self, db: PostgresAdapter) -> None:
+        entity = db.get_entity(TEMPERATURE)
+        assert entity.removed is False
+        assert entity.last_value not in (None, "")
+
+
 class TestBulkCorrectionIntegration:
+    # 1_780_002_000.0 is exactly on an hour boundary; +600 keeps every reading
+    # in this fixture (spanning up to 1200s further) inside that same hour.
+    BASE = 1_780_002_600.0
+
+    @pytest.fixture
+    def bulk_entity(self, config: DatabaseConfig, request: Any) -> Iterator[str]:
+        entity_id = f"sensor.bulk_it_{request.node.name.lower()[:40]}"
+        readings = [
+            (self.BASE, "10.0"),
+            (self.BASE + 300, "-999.0"),
+            (self.BASE + 600, "-999.0"),
+            (self.BASE + 900, "-999.0"),
+            (self.BASE + 1200, "30.0"),
+        ]
+        _create_bulk_test_entity(config, entity_id, readings)
+        try:
+            yield entity_id
+        finally:
+            _delete_bulk_test_entity(config, entity_id)
+
     def _range(self, db: PostgresAdapter, entity_id: str) -> tuple[float, float]:
         points = db.fetch_states(entity_id, 0, 2_000_000_000, limit=5000).points
         return points[100].ts, points[110].ts
@@ -1569,17 +1643,44 @@ class TestBulkCorrectionIntegration:
         assert after == before
         assert db.list_corrections(entity_id=TEMPERATURE) == []
 
-    def test_restoring_many_corrections_looks_the_entity_up_once(
-        self, db: PostgresAdapter, monkeypatch: pytest.MonkeyPatch
+    def test_restoring_a_lone_correction_looks_the_entity_up_once(
+        self, db: PostgresAdapter, bulk_entity: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        start, end = self._range(db, TEMPERATURE)
+        # A correction on its own in its hour also puts back the statistics it recorded,
+        # which used to look the entity up again.
         result = db.apply_bulk_correction(
-            entity_id=TEMPERATURE,
-            start_ts=start,
-            end_ts=end,
+            entity_id=bulk_entity,
+            start_ts=self.BASE + 250,
+            end_ts=self.BASE + 350,
             strategy="constant",
             value="20.0",
-            quality=Quality.FROZEN,
+            quality=Quality.BAD_COMM,
+            note=None,
+            created_by="pytest",
+        )
+        assert result.applied == 1
+        calls: list[str] = []
+        real = db.get_statistics_metadata
+
+        def counting(entity_id: str) -> Any:
+            calls.append(entity_id)
+            return real(entity_id)
+
+        monkeypatch.setattr(db, "get_statistics_metadata", counting)
+        outcome = db.restore_corrections(result.correction_ids, "pytest")
+        assert outcome.restored == 1
+        assert calls == [bulk_entity]
+
+    def test_restoring_many_corrections_looks_the_entity_up_once(
+        self, db: PostgresAdapter, bulk_entity: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        result = db.apply_bulk_correction(
+            entity_id=bulk_entity,
+            start_ts=self.BASE + 150,
+            end_ts=self.BASE + 1050,
+            strategy="constant",
+            value="20.0",
+            quality=Quality.BAD_COMM,
             note=None,
             created_by="pytest",
         )
@@ -1592,8 +1693,8 @@ class TestBulkCorrectionIntegration:
 
         monkeypatch.setattr(db, "get_statistics_metadata", counting)
         outcome = db.restore_corrections(result.correction_ids, "pytest")
-        assert outcome.restored == result.applied
-        assert calls == [TEMPERATURE]
+        assert outcome.restored == 3
+        assert calls == [bulk_entity]
 
     def test_interpolate_strategy_ramps_linearly(self, db: PostgresAdapter) -> None:
         start, end = self._range(db, TEMPERATURE)

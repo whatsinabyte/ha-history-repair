@@ -269,6 +269,21 @@ class TestEntityApi:
         response = client.get("/api/entities/sensor.living_room_temperature/states?suspects=nan")
         assert response.status_code == 400
 
+    def test_a_removed_entity_lists_its_last_reading_and_says_it_was_removed(
+        self, client: Any, adapter: FakeAdapter
+    ) -> None:
+        adapter.add_entity("sensor.gone", SensorType.MEASUREMENT)
+        adapter.add_state("sensor.gone", 800, SEED_WINDOW[0] + 10, "19.0")
+        adapter.add_state("sensor.gone", 801, SEED_WINDOW[0] + 20, "21.5")
+        adapter.add_state("sensor.gone", 802, SEED_WINDOW[0] + 30, "")
+        [listed] = client.get("/api/entities?search=sensor.gone").get_json()["entities"]
+        assert (listed["last_value"], listed["removed"]) == ("21.5", True)
+        assert listed["last_updated_ts"] == SEED_WINDOW[0] + 30
+
+    def test_an_entity_that_is_still_reporting_is_not_marked_removed(self, client: Any) -> None:
+        body = client.get("/api/entities?search=living_room").get_json()
+        assert [e["removed"] for e in body["entities"]] == [False]
+
     def test_a_counter_entity_uses_counter_detection(
         self, client: Any, adapter: FakeAdapter
     ) -> None:

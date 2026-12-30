@@ -17,6 +17,11 @@ from hr_models import SensorType, StatisticsMetadata
 from hr_statistics import convert_unit, reading_increase
 
 
+def is_removed(last_updated_ts: object, newest_state: object) -> bool:
+    """Whether an entity's newest row is the empty one Home Assistant writes on removal."""
+    return last_updated_ts is not None and newest_state in (None, "")
+
+
 def require_numeric_state(state: object) -> None:
     """Refuse to correct a reading that is not a number, such as 'unavailable'.
 

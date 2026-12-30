@@ -7,12 +7,17 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Restoring a correction looked up the sensor's statistics a second time for every correction that was alone in its hour. A PostgreSQL test of that, which depended on the time of day, failed now and then in CI; it and the same checks in the other two suites now use fixed readings.
 - The bar with the Close button above a sensor opened from the Entities table now stays in view while the sensor is read. It scrolled away with the page, because the table's wrapper had become the thing it stuck to.
 - Correcting a counter's reading so that the next one is lower, when the five-minute rows
   between them have been purged, left the fall out of every later total: the first row
   that is left was not rebuilt.
 
 ### Changed
+- An entity that was removed from Home Assistant now shows its last reading in the list,
+  marked "removed", where the value column was blank. Home Assistant ends a removed entity's
+  history with an empty row, and the list showed that row; the time column still shows when it
+  was removed. The sensor's page also finds its name and unit again.
 - Readings that are `unavailable` or `unknown` are now marked as grey diamonds along the
   bottom of the graph and counted ("2 readings unavailable or unknown, marked along the
   bottom"), where they used to be mentioned as "non-numeric, shown as gaps" with nothing to

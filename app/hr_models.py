@@ -45,6 +45,9 @@ class Entity:
     last_value: str | None
     last_updated_ts: float | None
     correction_count: int = 0
+    # The newest row is Home Assistant's mark that the entity was removed, so
+    # `last_value` is the last reading from before that, and `last_updated_ts` the removal.
+    removed: bool = False
 
 
 @dataclass(frozen=True)

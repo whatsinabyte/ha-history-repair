@@ -1435,6 +1435,59 @@ def _delete_bulk_test_entity(config: SQLiteConfig, entity_id: str) -> None:
         conn.close()
 
 
+def _add_removal_row(config: SQLiteConfig, entity_id: str, ts: float) -> None:
+    """The empty row Home Assistant writes when an entity is removed."""
+    conn = sqlite3.connect(config.path)
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT metadata_id FROM states_meta WHERE entity_id = ?", (entity_id,))
+        metadata_id = cur.fetchone()[0]
+        cur.execute(
+            "INSERT INTO states (metadata_id, state, last_updated_ts, last_reported_ts) "
+            "VALUES (?, '', ?, ?)",
+            (metadata_id, ts, ts),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestRemovedEntity:
+    """An entity whose history ends with Home Assistant's removal row."""
+
+    BASE = time.time() - 86400
+
+    @pytest.fixture
+    def removed_entity(self, config: SQLiteConfig, request: Any) -> Iterator[str]:
+        entity_id = f"sensor.removed_it_{request.node.name.lower()[:40]}"
+        _create_bulk_test_entity(
+            config, entity_id, [(self.BASE, "10.0"), (self.BASE + 300, "21.5")]
+        )
+        _add_removal_row(config, entity_id, self.BASE + 600)
+        try:
+            yield entity_id
+        finally:
+            _delete_bulk_test_entity(config, entity_id)
+
+    def test_the_last_reading_is_shown_and_the_removal_is_flagged(
+        self, db: SQLiteAdapter, removed_entity: str
+    ) -> None:
+        [listed] = db.list_entities(search=removed_entity)
+        assert (listed.last_value, listed.removed) == ("21.5", True)
+        # The time is when it was removed, not when the last reading came in.
+        assert listed.last_updated_ts == pytest.approx(self.BASE + 600)
+
+    def test_the_entity_page_reads_the_same(self, db: SQLiteAdapter, removed_entity: str) -> None:
+        entity = db.get_entity(removed_entity)
+        assert (entity.last_value, entity.removed) == ("21.5", True)
+        assert entity.last_updated_ts == pytest.approx(self.BASE + 600)
+
+    def test_an_entity_still_reporting_is_not_flagged(self, db: SQLiteAdapter) -> None:
+        entity = db.get_entity(TEMPERATURE)
+        assert entity.removed is False
+        assert entity.last_value not in (None, "")
+
+
 class TestBulkCorrectionIntegration:
     """The SQL behind bulk correction, against a real SQLite file.
 
@@ -1587,6 +1640,34 @@ class TestBulkCorrectionIntegration:
         after = [p.value for p in db.fetch_states(bulk_entity, 0, 2_000_000_000).points]
         assert after == before
         assert db.list_corrections(entity_id=bulk_entity) == []
+
+    def test_restoring_a_lone_correction_looks_the_entity_up_once(
+        self, db: SQLiteAdapter, bulk_entity: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A correction on its own in its hour also puts back the statistics it recorded,
+        # which used to look the entity up again.
+        result = db.apply_bulk_correction(
+            entity_id=bulk_entity,
+            start_ts=self.BASE + 250,
+            end_ts=self.BASE + 350,
+            strategy="constant",
+            value="20.0",
+            quality=Quality.BAD_COMM,
+            note=None,
+            created_by="pytest",
+        )
+        assert result.applied == 1
+        calls: list[str] = []
+        real = db.get_statistics_metadata
+
+        def counting(entity_id: str) -> Any:
+            calls.append(entity_id)
+            return real(entity_id)
+
+        monkeypatch.setattr(db, "get_statistics_metadata", counting)
+        outcome = db.restore_corrections(result.correction_ids, "pytest")
+        assert outcome.restored == 1
+        assert calls == [bulk_entity]
 
     def test_restoring_many_corrections_looks_the_entity_up_once(
         self, db: SQLiteAdapter, bulk_entity: str, monkeypatch: pytest.MonkeyPatch
