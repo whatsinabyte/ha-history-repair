@@ -165,6 +165,15 @@ class TestMqttPublisherAgainstARealBroker:
 
 class TestRunPublisherLoopAgainstARealBroker:
     def test_end_to_end_through_the_real_entry_point(self) -> None:
+        # The unclean-disconnect test before this one leaves "offline" retained on the same
+        # topic, and a subscriber is handed that first. Leave it there on purpose: the
+        # publisher's own "online" is what this test waits for.
+        stale = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        stale.connect(str(_HOST), _PORT)
+        stale.loop_start()
+        stale.publish(_availability_topic(_NODE_ID), "offline", retain=True).wait_for_publish()
+        stale.loop_stop()
+        stale.disconnect()
         subscriber = _Subscriber([_state_topic(_NODE_ID), _availability_topic(_NODE_ID)])
         stop_event = threading.Event()
         thread = threading.Thread(
@@ -172,10 +181,11 @@ class TestRunPublisherLoopAgainstARealBroker:
             args=(_discovered(), "0.1.0", lambda: True, stop_event),
             kwargs={"poll_interval": 1000.0, "node_id": _NODE_ID},
         )
+        assert subscriber.wait_for(_availability_topic(_NODE_ID)) == "offline"
         thread.start()
         try:
-            assert subscriber.wait_for(_availability_topic(_NODE_ID)) == "online"
-            assert subscriber.wait_for(_state_topic(_NODE_ID)) == "ON"
+            assert subscriber.wait_for_value(_availability_topic(_NODE_ID), "online") == "online"
+            assert subscriber.wait_for_value(_state_topic(_NODE_ID), "ON") == "ON"
         finally:
             stop_event.set()
             thread.join(timeout=5)
